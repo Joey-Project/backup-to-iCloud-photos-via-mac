@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#18344a">
+    <meta name="description" content="The installable web app shell for iCloud Photos Backup.">
+    <title>iCloud Photos Backup</title>
+    <link rel="manifest" href="./manifest.webmanifest">
+    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+    <link rel="stylesheet" href="./styles.css">
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <main class="page">
+      <section class="welcome" aria-labelledby="page-title">
+        <img class="app-icon" src="./icons/icon-192.png" width="72" height="72" alt="">
+        <h1 id="page-title">iCloud Photos Backup</h1>
+        <p class="intro">
+          Photo backup setup is unavailable in this starter. This page does not access or upload photos.
+        </p>
+
+        <section class="offline-card" aria-labelledby="offline-title">
+          <h2 id="offline-title">Offline app shell</h2>
+          <p id="offline-status" role="status" aria-live="polite">Checking offline support…</p>
+        </section>
+
+        <p class="install-note">Install from your browser menu over HTTPS or localhost.</p>
+      </section>
+    </main>
+  </body>
+</html>

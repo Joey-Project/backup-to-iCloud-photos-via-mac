@@ -1,0 +1,43 @@
+name: iCloudPhotosBackup
+options:
+  bundleIdPrefix: com.joeyproject
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+
+targets:
+  ICloudPhotosBackupIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.joeyproject.icloudphotosbackup
+        PRODUCT_NAME: iCloud Photos Backup
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: iCloud Photos Backup
+        INFOPLIST_KEY_CFBundleName: iCloud Photos Backup
+
+  ICloudPhotosBackupMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.joeyproject.icloudphotosbackup
+        PRODUCT_NAME: iCloud Photos Backup
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: iCloud Photos Backup
+        INFOPLIST_KEY_CFBundleName: iCloud Photos Backup
+
+schemes:
+  ICloudPhotosBackupIOS:
+    build:
+      targets:
+        ICloudPhotosBackupIOS: all
+  ICloudPhotosBackupMac:
+    build:
+      targets:
+        ICloudPhotosBackupMac: all
