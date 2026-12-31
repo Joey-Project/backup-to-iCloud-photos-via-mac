@@ -20,9 +20,9 @@ successful load and service worker activation, the app shell can reload offline.
 Use HTTPS when hosting it outside of localhost. [PWA installation requirements](https://developer.mozilla.org/en-US/docs/Web/Progressive_web_apps/Guides/Making_PWAs_installable)
 
 When changing cached shell files, update the cache version in
-[`web/service-worker.js`](web/service-worker.js) so installed clients refresh the
-shell. For an uncached development preview, bypass the service worker in browser
-DevTools.
+[`web/service-worker.js`](web/service-worker.js). The new version activates after
+all windows and tabs using the previous version close. For an uncached development
+preview, bypass the service worker in browser DevTools.
 
 ### Android
 

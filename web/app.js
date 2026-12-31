@@ -27,10 +27,10 @@ function waitForActivation(registration) {
 }
 
 if (offlineStatus) {
-  if (!("serviceWorker" in navigator)) {
-    offlineStatus.textContent = "Offline support is unavailable in this browser.";
-  } else if (!window.isSecureContext) {
+  if (!window.isSecureContext) {
     offlineStatus.textContent = "Serve over HTTPS or localhost to enable offline support.";
+  } else if (!("serviceWorker" in navigator)) {
+    offlineStatus.textContent = "Offline support is unavailable in this browser.";
   } else {
     navigator.serviceWorker
       .register("./service-worker.js", { scope: "./" })

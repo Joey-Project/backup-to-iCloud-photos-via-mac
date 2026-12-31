@@ -1,8 +1,7 @@
 const scopeUrl = new URL(self.registration.scope);
-const CACHE_PREFIX = `icloud-photos-backup-web-${encodeURIComponent(scopeUrl.pathname)}-`;
+const CACHE_PREFIX = `icloud-photos-backup-web-${encodeURIComponent(scopeUrl.pathname)}:`;
 const CACHE_NAME = `${CACHE_PREFIX}v1`;
 const SHELL_FILES = [
-  "./",
   "./index.html",
   "./styles.css",
   "./app.js",
@@ -28,8 +27,11 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(SHELL_FILES.map((file) => new URL(file, scopeUrl))))
-      .then(() => self.skipWaiting()),
+      .then((cache) =>
+        cache.addAll(
+          SHELL_FILES.map((file) => new Request(new URL(file, scopeUrl), { cache: "reload" })),
+        ),
+      ),
   );
 });
 
@@ -62,10 +64,17 @@ self.addEventListener("fetch", (event) => {
     }
 
     event.respondWith(
-      fetch(request).catch(async () => {
-        const cache = await caches.open(CACHE_NAME);
+      caches.open(CACHE_NAME).then(async (cache) => {
         const cachedShell = await cache.match(appShellUrl);
-        return cachedShell || Response.error();
+        if (cachedShell) {
+          return cachedShell;
+        }
+
+        try {
+          return await fetch(request);
+        } catch {
+          return Response.error();
+        }
       }),
     );
     return;
