@@ -119,6 +119,17 @@ test('local receiver resumes, verifies, deduplicates, and restores complete orig
   assert.equal(failed.state, 'FAILED_INTEGRITY');
   assert.equal(failed.receipt, undefined);
 
+  // A new index is acknowledged on its own merits; status and commit still verify prior indexes.
+  const stagingBytes = Buffer.alloc(upload.chunkSize + 1, 0x18);
+  const staging = await success(await vault.request('/uploads', json(manifest(stagingBytes))));
+  const stagingRoute = `/uploads/${staging.uploadId}`;
+  await success(await put(stagingRoute, 0, stagingBytes.subarray(0, upload.chunkSize)));
+  const staged = join(vault.scratch, 'vault', 'staging', staging.uploadId.toLowerCase(), '0.chunk');
+  await writeFile(staged, Buffer.from('synthetic corruption'));
+  assert.deepEqual(await success(await put(stagingRoute, 1, stagingBytes.subarray(upload.chunkSize))), { index: 1 });
+  assert.equal((await success(await vault.request(stagingRoute))).state, 'FAILED_INTEGRITY');
+  assert.equal((await vault.request(`${stagingRoute}/commit`, commit)).status, 422);
+
   await vault.stop();
   const originalExport = await vault.exportOriginal(upload.uploadId, 'original.bin');
   assert.deepEqual(await readFile(originalExport), bytes);
@@ -207,6 +218,12 @@ test('Chrome PWA backs up reselected edits and new files through the Mac receive
   }, 'the verified edit and new file');
   assert.ok(uploads.includes(first));
   assert.equal(new Set(uploads).size, 3);
+  const cachedShell = await page.evaluate(`(async () => {
+    const script = document.querySelector('script[type=module][src]')?.src;
+    const stylesheet = document.querySelector('link[rel=stylesheet][href]')?.href;
+    return Boolean(script && stylesheet && await caches.match(script) && await caches.match(stylesheet));
+  })()`);
+  assert.ok(cachedShell, 'the built script and stylesheet must be cached for offline startup');
   assert.equal(await page.evaluate(`(async () => {
     for (const name of await caches.keys()) {
       const entries = await (await caches.open(name)).keys();
@@ -217,7 +234,7 @@ test('Chrome PWA backs up reselected edits and new files through the Mac receive
   await vault.stop();
   await page.navigate('about:blank');
   await page.navigate(vault.origin);
-  await eventually(() => page.evaluate('Boolean(document.querySelector("#mock-token"))'), 'the offline pairing form');
+  await eventually(() => page.evaluate('document.querySelectorAll("[data-task-id]").length === 3'), 'the initialized offline queue');
   const restored = [];
   for (const [index, uploadId] of uploads.entries()) {
     restored.push(await readFile(await vault.exportOriginal(uploadId, `restored-${index}.bmp`)));

@@ -2,7 +2,6 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { spawn, execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -23,7 +22,7 @@ export async function eventually(probe, description) {
 export async function createLocalVault(t) {
   const binary = resolve(process.env.VAULT_RECEIVER_BIN);
   const scratch = await mkdtemp(join(tmpdir(), 'photo-vault-test-'));
-  const holder = createServer();
+  let origin;
   let receiver;
 
   async function stop(signal = 'SIGTERM') {
@@ -43,12 +42,6 @@ export async function createLocalVault(t) {
     await rm(scratch, { recursive: true, force: true });
   });
 
-  holder.listen(0, '127.0.0.1');
-  await once(holder, 'listening');
-  const { port } = holder.address();
-  await new Promise((done) => holder.close(done));
-
-  const origin = `http://127.0.0.1:${port}`;
   const token = randomBytes(32).toString('hex');
   const options = {
     cwd: scratch,
@@ -56,7 +49,6 @@ export async function createLocalVault(t) {
       PATH: process.env.PATH,
       VAULT_ROOT: join(scratch, 'vault'),
       VAULT_WEB_ROOT: resolve(process.env.VAULT_WEB_ROOT ?? 'web/dist'),
-      VAULT_PORT: String(port),
       VAULT_MOCK_TOKEN: token,
     },
   };
@@ -74,6 +66,7 @@ export async function createLocalVault(t) {
 
   async function start() {
     let output = '';
+    origin = undefined;
     receiver = spawn(binary, ['serve'], { ...options, stdio: ['ignore', 'pipe', 'ignore'] });
     receiver.stdout.setEncoding('utf8').on('data', (chunk) => {
       output = (output + chunk).slice(-4096);
@@ -85,7 +78,9 @@ export async function createLocalVault(t) {
       }
       try {
         const fingerprint = output.match(/^PUBLIC_KEY_SHA256=([a-f0-9]{64})$/m)?.[1];
-        if (!fingerprint) return false;
+        const listening = output.match(/^LISTENING=(http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4})$/m)?.[1];
+        if (!fingerprint || !listening) return false;
+        origin = listening;
         const response = await request('/session');
         return response.ok && { ...await response.json(), fingerprint };
       } catch (error) {
@@ -101,5 +96,5 @@ export async function createLocalVault(t) {
     return destination;
   }
 
-  return { origin, token, scratch, request, start, stop, exportOriginal };
+  return { get origin() { return origin; }, token, scratch, request, start, stop, exportOriginal };
 }

@@ -8,7 +8,7 @@ import XCTest
 @testable import VaultReceiver
 
 final class ReceiverApplicationTests: XCTestCase {
-    func testSessionAndStaticWebResponsesAreNoStore() async throws {
+    func testSessionIsNoStoreAndStaticWebCanBeCached() async throws {
         try await withReceiver { app, token in
             try await app.test(
                 .GET,
@@ -25,7 +25,7 @@ final class ReceiverApplicationTests: XCTestCase {
             try await app.test(.GET, "/", headers: headers()) { response in
                 XCTAssertEqual(response.status, .ok)
                 XCTAssertEqual(response.body.string, "<!doctype html><title>fixture</title>")
-                XCTAssertEqual(response.headers.first(name: "cache-control"), "no-store")
+                XCTAssertFalse(response.headers.first(name: "cache-control")?.contains("no-store") ?? false)
             }
         }
     }

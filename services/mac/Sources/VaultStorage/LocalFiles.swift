@@ -48,16 +48,61 @@ struct FileDigest {
     let sha256: String
 }
 
-func ensurePrivateDirectory(_ url: URL) throws {
-    if mkdir(url.path, mode_t(0o700)) != 0, errno != EEXIST {
-        throw FileSystemFailure(code: errno)
+func ensurePrivateDirectory(_ url: URL, beforeParentSync: (() throws -> Void)? = nil) throws {
+    let target = url.standardizedFileURL
+    var missing: [URL] = []
+    var cursor = target
+
+    while true {
+        var metadata = stat()
+        if lstat(cursor.path, &metadata) == 0 {
+            if (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) {
+                break
+            }
+            if cursor != target,
+               (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFLNK),
+               stat(cursor.path, &metadata) == 0,
+               (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) {
+                break
+            }
+            throw StorageError.unavailable
+        }
+        guard errno == ENOENT else {
+            throw FileSystemFailure(code: errno)
+        }
+        missing.append(cursor)
+        let parent = cursor.deletingLastPathComponent()
+        guard parent != cursor else {
+            throw StorageError.unavailable
+        }
+        cursor = parent
     }
+
+    for directory in missing.reversed() {
+        if mkdir(directory.path, mode_t(0o700)) != 0, errno != EEXIST {
+            throw FileSystemFailure(code: errno)
+        }
+        var metadata = stat()
+        guard lstat(directory.path, &metadata) == 0,
+              (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+              chmod(directory.path, mode_t(0o700)) == 0 else {
+            throw StorageError.unavailable
+        }
+        if directory != target {
+            try synchronizeDirectory(directory.deletingLastPathComponent())
+        }
+    }
+
     var metadata = stat()
-    guard lstat(url.path, &metadata) == 0,
+    guard lstat(target.path, &metadata) == 0,
           (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
-          chmod(url.path, mode_t(0o700)) == 0 else {
+          chmod(target.path, mode_t(0o700)) == 0 else {
         throw StorageError.unavailable
     }
+    try beforeParentSync?()
+    // Always sync even when the directory already existed. A prior attempt may
+    // have created it and stopped before making the parent entry durable.
+    try synchronizeDirectory(target.deletingLastPathComponent())
 }
 
 func ensureRegularFileOrMissing(_ url: URL) throws {
@@ -74,7 +119,7 @@ func ensureRegularFileOrMissing(_ url: URL) throws {
 }
 
 func synchronizeDirectory(_ url: URL) throws {
-    let descriptor = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    let descriptor = open(url.path, O_RDONLY | O_DIRECTORY)
     guard descriptor >= 0 else {
         throw FileSystemFailure(code: errno)
     }

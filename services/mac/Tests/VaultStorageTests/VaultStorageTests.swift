@@ -173,6 +173,31 @@ final class VaultStorageTests: XCTestCase {
         XCTAssertEqual(repeated.receipt, recovered.receipt)
     }
 
+    func testParentDirectorySyncFailureBlocksResponsesAndRetrySyncsExistingEntries() async throws {
+        let root = try makeRoot()
+        let bytes = Data("synthetic-parent-sync".utf8)
+        let requestID = UUID()
+        let injector = StorageFaultInjector(failingOnceAt: [
+            .beforeChunkDirectoryParentSync,
+            .beforeObjectDirectoryParentSync
+        ])
+        let store = try VaultStore(root: root, faultInjector: injector)
+
+        await assertStorageError(.unavailable) {
+            _ = try await store.create(requestId: requestID, sha256: sha256(bytes), size: bytes.count)
+        }
+        let resumed = try await store.create(requestId: requestID, sha256: sha256(bytes), size: bytes.count)
+        XCTAssertEqual(resumed.state, .receiving)
+        _ = try await store.putChunk(uploadID: resumed.uploadId, index: 0, data: bytes)
+
+        await assertStorageError(.unavailable) {
+            _ = try await store.commit(uploadID: resumed.uploadId)
+        }
+        let durable = try await store.commit(uploadID: resumed.uploadId)
+        XCTAssertEqual(durable.state, .durable)
+        XCTAssertNotNil(durable.receipt)
+    }
+
     func testMissingChunksStayUnverifiedAndCorruptCommittedObjectsAreErrors() async throws {
         let root = try makeRoot()
         let store = try VaultStore(root: root)

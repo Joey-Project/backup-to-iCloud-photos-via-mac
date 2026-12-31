@@ -32,14 +32,28 @@ mock credential. Keep the same data directory to test restart and recovery.
 export VAULT_ROOT="$(mktemp -d)"
 export VAULT_MOCK_TOKEN="$(openssl rand -hex 32)"
 export VAULT_WEB_ROOT="$PWD/web/dist"
-export VAULT_PORT=8080
+unset VAULT_PORT
 "$VAULT_RECEIVER_BIN" serve
 ```
 
-Open `http://127.0.0.1:8080/`. Enter the mock credential and the public key
-fingerprint printed at receiver startup. Select synthetic files, or reselect a
-folder if the browser supports directory input. A verified entry means that the
-Mac receipt matched both the selected bytes and the pinned signing key.
+The receiver prints a `LISTENING=` URL with a new loopback port. Use that URL in a
+fresh, isolated browser profile before entering the mock credential. A profile
+can retain a service worker that controls a previously used origin.
+
+In a second terminal, paste the printed URL without the `LISTENING=` prefix.
+
+```bash
+read -r vault_url
+vault_profile="$(mktemp -d)"
+open -na "Google Chrome" --args "--user-data-dir=$vault_profile" --no-first-run "$vault_url"
+```
+
+Enter the mock credential and the public key fingerprint printed at startup.
+Select synthetic files, or reselect a folder if the browser supports directory
+input. A verified entry means that the Mac receipt matched both the selected
+bytes and the pinned signing key. For a receiver restart within the same isolated
+test, set `VAULT_PORT` to its first assigned port to keep that profile's queue
+reachable at the same origin.
 
 For an offline read-back, copy a verified entry's upload ID and stop the receiver.
 Set `upload_id` to that UUID and choose a new output path. The CLI verifies the

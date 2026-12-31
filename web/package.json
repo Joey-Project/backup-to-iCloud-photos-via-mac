@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
+    "pretest": "npm run build",
     "test": "node --test"
   },
   "dependencies": {

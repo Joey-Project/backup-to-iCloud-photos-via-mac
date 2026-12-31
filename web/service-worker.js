@@ -1,13 +1,8 @@
 const scopeUrl = new URL(self.registration.scope);
 const CACHE_PREFIX = `icloud-photos-backup-web-${encodeURIComponent(scopeUrl.pathname)}:`;
-const CACHE_NAME = `${CACHE_PREFIX}v2`;
-const SHELL_FILES = [
-  "./index.html",
-  "./manifest.webmanifest",
-  "./icons/icon-192.png",
-  "./icons/icon-512.png",
-  "./icons/apple-touch-icon.png",
-];
+const CACHE_VERSION = "development";
+const CACHE_NAME = `${CACHE_PREFIX}${CACHE_VERSION}`;
+const SHELL_FILES = ["./index.html"];
 
 const appShellUrl = new URL("./index.html", scopeUrl);
 const scopeRootPath = scopeUrl.pathname;
@@ -34,6 +29,7 @@ function isCacheableResponse(response) {
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
+    // This build-time list is exact; Cache Storage intentionally stores these assets even when the receiver marks them no-store.
     caches.open(CACHE_NAME).then((cache) =>
       cache.addAll(SHELL_FILES.map((file) => new Request(new URL(file, scopeUrl), { cache: "reload" }))),
     ),

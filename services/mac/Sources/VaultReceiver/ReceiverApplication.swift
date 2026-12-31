@@ -14,7 +14,7 @@ public enum ReceiverApplication {
         webRoot: URL,
         port: Int
     ) async throws -> Application {
-        guard isValidToken(token), (1...65_535).contains(port) else {
+        guard isValidToken(token), (0...65_535).contains(port) else {
             throw ReceiverConfigurationError.invalidConfiguration
         }
 
@@ -39,7 +39,7 @@ public enum ReceiverApplication {
         app.http.server.configuration.idleTimeout = .seconds(30)
 
         app.middleware.use(
-            ReceiverMiddleware(expectedHost: "127.0.0.1:\(port)", token: token),
+            ReceiverMiddleware(configuredPort: port, token: token),
             at: .end
         )
         app.middleware.use(
@@ -89,18 +89,7 @@ public enum ReceiverApplication {
                 throw Abort(.badRequest)
             }
 
-            let current = try await store.status(uploadID: uploadID)
-            let chunkCount = (current.size + current.chunkSize - 1) / current.chunkSize
-            guard index < chunkCount else {
-                throw Abort(.badRequest)
-            }
-            let offset = index * current.chunkSize
-            let expectedSize = min(current.chunkSize, current.size - offset)
             let data = body.getData(at: body.readerIndex, length: body.readableBytes) ?? Data()
-            guard data.count == expectedSize else {
-                throw StorageError.integrityFailure
-            }
-
             return try jsonResponse(
                 await store.putChunk(uploadID: uploadID, index: index, data: data)
             )
@@ -261,12 +250,12 @@ private actor RequestGate {
 }
 
 private struct ReceiverMiddleware: AsyncMiddleware {
-    private let expectedHost: String
+    private let configuredPort: Int
     private let token: String
     private let gate = RequestGate(limit: 8)
 
-    init(expectedHost: String, token: String) {
-        self.expectedHost = expectedHost
+    init(configuredPort: Int, token: String) {
+        self.configuredPort = configuredPort
         self.token = token
     }
 
@@ -282,7 +271,6 @@ private struct ReceiverMiddleware: AsyncMiddleware {
 
         do {
             let response = try await next.respond(to: request)
-            response.headers.replaceOrAdd(name: "Cache-Control", value: "no-store")
             await gate.release()
             return response
         } catch {
@@ -292,6 +280,11 @@ private struct ReceiverMiddleware: AsyncMiddleware {
     }
 
     private func policyRejection(for request: Request) -> Response? {
+        let port = configuredPort == 0 ? request.application.http.server.shared.localAddress?.port : configuredPort
+        guard let port, port > 0 else {
+            return errorResponse(code: "invalid_origin", status: 403)
+        }
+        let expectedHost = "127.0.0.1:\(port)"
         let hostValues = request.headers[canonicalForm: "host"]
         guard hostValues.count == 1, hostValues[0] == expectedHost else {
             return errorResponse(code: "invalid_origin", status: 403)

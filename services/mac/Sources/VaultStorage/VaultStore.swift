@@ -7,6 +7,8 @@ private let vaultChunkSize = 4 * 1_024 * 1_024
 private let localOwnerID = "local-fixture"
 
 enum StorageFaultPoint: Hashable {
+    case beforeChunkDirectoryParentSync
+    case beforeObjectDirectoryParentSync
     case afterChunkPublication
     case afterObjectPublication
 }
@@ -73,12 +75,10 @@ public actor VaultStore {
             throw StorageError.invalidInput
         }
         let root = root.standardizedFileURL
+        guard root.path != "/" else {
+            throw StorageError.invalidInput
+        }
         do {
-            try FileManager.default.createDirectory(
-                at: root,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: NSNumber(value: 0o700)]
-            )
             try ensurePrivateDirectory(root)
             let lock = try ProcessLock(url: root.appendingPathComponent("writer.lock"))
             let staging = root.appendingPathComponent("staging", isDirectory: true)
@@ -179,7 +179,9 @@ public actor VaultStore {
                 )
                 _ = try statement.step()
             }
-            try ensurePrivateDirectory(stagingDirectory(uploadID))
+            try ensurePrivateDirectory(stagingDirectory(uploadID)) {
+                try self.faultInjector?.hit(.beforeChunkDirectoryParentSync)
+            }
             return UploadStatus(
                 uploadId: uploadID,
                 sha256: sha256,
@@ -219,7 +221,9 @@ public actor VaultStore {
             }
 
             let directory = stagingDirectory(uploadID)
-            try ensurePrivateDirectory(directory)
+            try ensurePrivateDirectory(directory) {
+                try self.faultInjector?.hit(.beforeChunkDirectoryParentSync)
+            }
             let destination = chunkURL(uploadID: uploadID, index: index)
             if try pathExists(destination) {
                 let orphan = try inspectFile(at: destination)
@@ -307,7 +311,9 @@ public actor VaultStore {
             }
 
             let objectDirectory = objectDirectory(sha256: upload.sha256)
-            try ensurePrivateDirectory(objectDirectory)
+            try ensurePrivateDirectory(objectDirectory) {
+                try self.faultInjector?.hit(.beforeObjectDirectoryParentSync)
+            }
             let finalURL = objectURL(sha256: upload.sha256)
             let (temporary, descriptor) = try createTemporaryFile(in: objectDirectory, prefix: "assemble")
             var descriptorOpen = true

@@ -56,12 +56,12 @@ enum VaultReceiverCommand {
 
         let port: Int
         if let rawPort = environment["VAULT_PORT"] {
-            guard let parsed = Int(rawPort), (1...65_535).contains(parsed) else {
+            guard let parsed = Int(rawPort), (0...65_535).contains(parsed) else {
                 throw CLIError.invalidConfiguration
             }
             port = parsed
         } else {
-            port = 8080
+            port = 0
         }
 
         let store = try VaultStore(root: URL(fileURLWithPath: rootPath, isDirectory: true))
