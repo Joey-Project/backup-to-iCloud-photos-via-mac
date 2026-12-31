@@ -3,6 +3,10 @@
 Development workspace for backing up photos to iCloud Photos via a Mac. This
 setup provides a welcome screen and build tooling for web, Android, iOS, and macOS.
 
+The [phase-one upload contract](docs/upload-contract.md) describes the approved
+local PWA-to-Mac checkpoint. The [original design](docs/design/DESIGN.md) records
+the broader roadmap, and [AGENTS.md](AGENTS.md) contains the code review rules.
+
 ## Develop locally
 
 Run these commands from the repository root. Each client has its own toolchain.
