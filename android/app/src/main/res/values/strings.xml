@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">iCloud Photos Backup</string>
+    <string name="starter_message">Photo backup setup is unavailable in this starter.</string>
+</resources>
