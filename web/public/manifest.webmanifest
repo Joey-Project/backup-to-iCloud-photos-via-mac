@@ -1,7 +1,7 @@
 {
   "name": "iCloud Photos Backup",
   "short_name": "Photos Backup",
-  "description": "The installable web app shell for iCloud Photos Backup.",
+  "description": "Select media for a local, resumable backup to your Mac.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

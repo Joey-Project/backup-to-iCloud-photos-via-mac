@@ -4,30 +4,83 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#18344a">
-    <meta name="description" content="The installable web app shell for iCloud Photos Backup.">
+    <meta name="description" content="Select media for a local, resumable backup to your Mac.">
     <title>iCloud Photos Backup</title>
-    <link rel="manifest" href="./manifest.webmanifest">
-    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
-    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
     <link rel="stylesheet" href="./styles.css">
     <script type="module" src="./app.js"></script>
   </head>
   <body>
     <main class="page">
-      <section class="welcome" aria-labelledby="page-title">
-        <img class="app-icon" src="./icons/icon-192.png" width="72" height="72" alt="">
-        <h1 id="page-title">iCloud Photos Backup</h1>
-        <p class="intro">
-          Photo backup setup is unavailable in this starter. This page does not access or upload photos.
-        </p>
+      <header class="hero">
+        <img class="app-icon" src="/icons/icon-192.png" width="64" height="64" alt="">
+        <div>
+          <p class="eyebrow">LOCAL PHOTO VAULT</p>
+          <h1>iCloud Photos Backup</h1>
+          <p class="intro">Send selected originals to your Mac and keep a resumable upload queue.</p>
+        </div>
+      </header>
 
-        <section class="offline-card" aria-labelledby="offline-title">
-          <h2 id="offline-title">Offline app shell</h2>
-          <p id="offline-status" role="status" aria-live="polite">Checking offline support…</p>
-        </section>
+      <section class="card pairing-card" aria-labelledby="pairing-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">01 · PAIR THIS BROWSER</p>
+            <h2 id="pairing-title">Connect to your Mac</h2>
+          </div>
+          <span class="step-mark" aria-hidden="true">A</span>
+        </div>
+        <p class="section-copy">Enter the temporary local token and the operator-provided SHA-256 fingerprint for the Mac signing key. Neither value is saved.</p>
+        <form id="pairing-form" autocomplete="off">
+          <label for="mock-token">Local access token</label>
+          <input id="mock-token" name="mock-token" type="password" autocomplete="off" spellcheck="false" required>
 
-        <p class="install-note">Install from your browser menu over HTTPS or localhost.</p>
+          <label for="key-pin">Mac signing-key fingerprint</label>
+          <input id="key-pin" name="key-pin" type="text" inputmode="text" autocapitalize="off" autocomplete="off" spellcheck="false" minlength="64" maxlength="64" pattern="[A-Fa-f0-9]{64}" aria-describedby="key-pin-help" required>
+          <p id="key-pin-help" class="field-help">64 hexadecimal characters. Check the value with the Mac operator.</p>
+
+          <button id="connect" class="button button-primary" type="submit">Connect and verify key</button>
+        </form>
+        <p id="connection-status" class="status-line" role="status" aria-live="polite" data-connection-state="disconnected">Not connected. Uploads stay paused until the local token and key pin are verified.</p>
       </section>
+
+      <section class="card selection-card" aria-labelledby="selection-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">02 · SELECT ORIGINALS</p>
+            <h2 id="selection-title">Choose files or scan a folder</h2>
+          </div>
+          <span class="step-mark" aria-hidden="true">B</span>
+        </div>
+        <p class="section-copy">Files are read in bounded slices. After a reload, select the same files again to resume; the app checks each full digest and size before sending missing chunks.</p>
+        <div class="selection-actions">
+          <label class="button button-primary" for="file-picker">Select or reselect files</label>
+          <input id="file-picker" class="visually-hidden" type="file" multiple>
+          <button id="scan-directory" class="button button-secondary" type="button" aria-describedby="directory-help">Scan a folder</button>
+          <input id="directory-picker" class="visually-hidden" type="file" multiple webkitdirectory directory>
+        </div>
+        <p id="directory-help" class="field-help">Folder scanning uses the browser’s directory chooser when supported. Otherwise, select the files manually.</p>
+        <p id="selection-status" class="status-line" role="status" aria-live="polite">No files selected.</p>
+      </section>
+
+      <section class="card queue-card" aria-labelledby="queue-title">
+        <div class="section-heading queue-heading">
+          <div>
+            <p class="eyebrow">03 · UPLOAD QUEUE</p>
+            <h2 id="queue-title">Your tasks</h2>
+          </div>
+          <span id="queue-count" class="queue-count">0 tasks</span>
+        </div>
+        <p class="section-copy">A verified row means the receiver’s signed durable receipt matched this task and the pinned Mac key. It does not report a Photos import or iCloud sync.</p>
+        <ol id="upload-queue" class="upload-queue" aria-live="polite" aria-relevant="additions text"></ol>
+        <p id="empty-queue" class="empty-state">Selected files will appear here. Your local queue stores task metadata only; it never stores media or credentials.</p>
+      </section>
+
+      <footer class="footer-note">
+        <p id="offline-status" role="status" aria-live="polite">Checking offline support…</p>
+        <p>Use this app with the local Mac receiver. Clearing browser site data clears this queue but never removes Mac objects.</p>
+      </footer>
     </main>
   </body>
 </html>
