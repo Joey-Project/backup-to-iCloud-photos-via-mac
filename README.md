@@ -1,7 +1,9 @@
 # iCloud Photos Backup
 
-Development workspace for backing up photos to iCloud Photos via a Mac. This
-setup provides a welcome screen and build tooling for web, Android, iOS, and macOS.
+Development workspace for backing up original media to a Mac and eventually
+importing it into iCloud Photos. The first upload checkpoint runs a local
+receiver with mock identity and supports PWA selection, resumable uploads, and
+verified original recovery.
 
 The [phase-one upload contract](docs/upload-contract.md) describes the approved
 local PWA-to-Mac checkpoint. The [original design](docs/design/DESIGN.md) records
@@ -11,22 +13,68 @@ the broader roadmap, and [AGENTS.md](AGENTS.md) contains the code review rules.
 
 Run these commands from the repository root. Each client has its own toolchain.
 
-### Web PWA
+### Local PWA and Mac receiver
 
-Serve [`web/`](web/) with Python 3 and open `http://127.0.0.1:4173/`.
+Use Node.js, npm, and the macOS Swift toolchain. Build the PWA and local receiver
+from the root of the checkout.
 
 ```bash
-python3 -m http.server 4173 --bind 127.0.0.1 --directory web
+npm --prefix web ci
+npm --prefix web run build
+swift build --package-path services/mac
+export VAULT_RECEIVER_BIN="$(swift build --package-path services/mac --show-bin-path)/VaultReceiver"
 ```
 
-On a supported browser, use its install control to add the PWA. After the first
-successful load and service worker activation, the app shell can reload offline.
-Use HTTPS when hosting it outside of localhost. [PWA installation requirements](https://developer.mozilla.org/en-US/docs/Web/Progressive_web_apps/Guides/Making_PWAs_installable)
+Start a loopback-only receiver using a temporary directory and an ephemeral
+mock credential. Keep the same data directory to test restart and recovery.
 
-When changing cached shell files, update the cache version in
-[`web/service-worker.js`](web/service-worker.js). The new version activates after
-all windows and tabs using the previous version close. For an uncached development
-preview, bypass the service worker in browser DevTools.
+```bash
+export VAULT_ROOT="$(mktemp -d)"
+export VAULT_MOCK_TOKEN="$(openssl rand -hex 32)"
+export VAULT_WEB_ROOT="$PWD/web/dist"
+unset VAULT_PORT
+"$VAULT_RECEIVER_BIN" serve
+```
+
+The receiver prints a `LISTENING=` URL with a new loopback port. Use that URL in a
+fresh, isolated browser profile before entering the mock credential. A profile
+can retain a service worker that controls a previously used origin.
+
+In a second terminal, paste the printed URL without the `LISTENING=` prefix.
+
+```bash
+read -r vault_url
+vault_profile="$(mktemp -d)"
+open -na "Google Chrome" --args "--user-data-dir=$vault_profile" --no-first-run "$vault_url"
+```
+
+Enter the mock credential and the public key fingerprint printed at startup.
+Select synthetic files, or reselect a folder if the browser supports directory
+input. A verified entry means that the Mac receipt matched both the selected
+bytes and the pinned signing key. For a receiver restart within the same isolated
+test, set `VAULT_PORT` to its first assigned port to keep that profile's queue
+reachable at the same origin.
+
+For an offline read-back, copy a verified entry's upload ID and stop the receiver.
+Set `upload_id` to that UUID and choose a new output path. The CLI verifies the
+stored bytes before exporting.
+
+```bash
+"$VAULT_RECEIVER_BIN" export "$upload_id" "$PWD/recovered-original"
+```
+
+Run the automated acceptance tests with a built receiver and PWA. The optional
+Chrome executable enables a real-browser test with a temporary profile.
+
+```bash
+CHROME_BINARY="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  node --test test/local-upload.node-test.mjs
+```
+
+The PWA caches its app shell. Uploads require the receiver to be online and the
+selected source bytes to be available. Local mock authentication and the
+unencrypted application payload are for synthetic loopback testing. See the
+[verification record](docs/poc-results.md) for tested and pending checks.
 
 ### Android
 
