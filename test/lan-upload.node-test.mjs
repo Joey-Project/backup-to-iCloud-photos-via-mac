@@ -203,6 +203,9 @@ test('Chrome resumes originals and keeps pending WebRTC uploads bound to their p
 
   await connect(firstVault, `${fingerprint[0] === '0' ? '1' : '0'}${fingerprint.slice(1)}`);
   await connect(firstVault, fingerprint);
+  const visibleActions = await page.evaluate(`['connect', 'lan-connect', 'lan-retry'].filter(id =>
+    document.getElementById(id).getClientRects().length > 0)`);
+  assert.deepEqual(visibleActions, ['lan-connect'], 'a connected LAN app shows only its active pairing action');
 
   // Interrupt the data channel before the second PUT starts, after the first PUT has been acknowledged.
   await page.evaluate(`(() => {
