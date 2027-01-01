@@ -47,6 +47,7 @@ targets:
         INFOPLIST_KEY_CFBundleName: PhotoImportProbe
         INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: Photo Import Probe adds one verified synthetic PNG to the explicitly confirmed test library.
         CODE_SIGN_ENTITLEMENTS: PhotoImportProbe/PhotoImportProbe.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
 
   PhotoImportProbeSupportTests:
     type: bundle.unit-test

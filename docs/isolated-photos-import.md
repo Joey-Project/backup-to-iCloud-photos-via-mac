@@ -5,6 +5,10 @@ accepts only the checked-in synthetic PNG and asks PhotoKit for add-only access
 after explicit operator confirmation. A successful probe and manual export from
 Photos verify a local import. iCloud Photos is disabled throughout this check.
 
+The signed macOS probe declares the [Photos Library entitlement][entitlement]
+for system resource access. The probe requests `.addOnly` at runtime and stops if
+Photos read/write access is already authorized for the app.
+
 ## Prepare the test account
 
 1. In System Settings under Users & Groups, create a standard local user, such
@@ -44,8 +48,9 @@ Photos verify a local import. iCloud Photos is disabled throughout this check.
    xcodebuild -project apple/iCloudPhotosBackup.xcodeproj -scheme PhotoImportProbe \
      -destination 'platform=macOS' -derivedDataPath "$probe_build_dir" \
      DEVELOPMENT_TEAM= CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES \
-     CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO build
+     CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO OTHER_CODE_SIGN_FLAGS='--options runtime' build
    codesign --verify --strict "$probe_build_dir/Build/Products/Debug/PhotoImportProbe.app"
+   codesign -d --entitlements - "$probe_build_dir/Build/Products/Debug/PhotoImportProbe.app"
    ```
 
 3. Make only the verified `recovered-probe.png` and the built
@@ -85,5 +90,6 @@ xcodebuild test -project apple/iCloudPhotosBackup.xcodeproj \
 ```
 
 [accounts]: https://support.apple.com/en-gb/guide/mac-help/mchl3e281fc9/mac
+[entitlement]: https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.personal-information.photos-library
 [library]: https://support.apple.com/en-gb/104946
 [privacy]: https://developer.apple.com/documentation/photokit/delivering-an-enhanced-privacy-experience-in-your-photos-app
