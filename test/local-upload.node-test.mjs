@@ -185,11 +185,11 @@ test('Chrome PWA backs up reselected edits and new files through the Mac receive
 
   const original = bitmap(0x19);
   const edit = bitmap(0x37);
-  const added = bitmap(0x53);
+  const added = await readFile(new URL('./fixtures/photo-import-probe.png', import.meta.url));
   await mkdir(join(vault.scratch, 'edited'));
   const originalPath = join(vault.scratch, 'first.bmp');
   const editedPath = join(vault.scratch, 'edited', 'first.bmp');
-  const addedPath = join(vault.scratch, 'new.bmp');
+  const addedPath = join(vault.scratch, 'photo-import-probe.png');
   await writeFile(originalPath, original);
   await writeFile(editedPath, edit);
   await writeFile(addedPath, added);
@@ -237,7 +237,7 @@ test('Chrome PWA backs up reselected edits and new files through the Mac receive
   await eventually(() => page.evaluate('document.querySelectorAll("[data-task-id]").length === 3'), 'the initialized offline queue');
   const restored = [];
   for (const [index, uploadId] of uploads.entries()) {
-    restored.push(await readFile(await vault.exportOriginal(uploadId, `restored-${index}.bmp`)));
+    restored.push(await readFile(await vault.exportOriginal(uploadId, `restored-${index}`)));
   }
   assert.ok(restored[uploads.indexOf(first)].equals(original));
   for (const expected of [original, edit, added]) {

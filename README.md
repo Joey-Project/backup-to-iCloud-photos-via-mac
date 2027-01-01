@@ -76,6 +76,9 @@ selected source bytes to be available. Local mock authentication and the
 unencrypted application payload are for synthetic loopback testing. See the
 [verification record](docs/poc-results.md) for tested and pending checks.
 
+Follow the [isolated Photos import procedure](docs/isolated-photos-import.md)
+to validate a recovered synthetic original in a dedicated macOS test account.
+
 ### Android
 
 Use JDK 17 and install Android SDK Platform 37 with Android Studio's SDK Manager.
