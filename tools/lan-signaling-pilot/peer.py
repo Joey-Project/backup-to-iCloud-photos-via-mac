@@ -44,6 +44,7 @@ BASE64URL_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 KEY_FILE_RE = re.compile(r"\A[A-Za-z0-9_-]{43}\Z")
 RELAY_HOST_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local\Z")
 MDNS_LABEL_RE = re.compile(r"\A[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.local\Z")
+CANDIDATE_FOUNDATION_RE = re.compile(r"\A[A-Za-z0-9+/]{1,32}\Z")
 ROOT = Path(__file__).resolve().parent
 PRIVATE_IPV4_NETWORKS = (
     ipaddress.ip_network("10.0.0.0/8"),
@@ -264,17 +265,17 @@ def validate_offer_plaintext(raw: bytes) -> dict[str, str | int]:
         raise ValueError("SDP must be ASCII") from exc
     if not sdp_bytes or len(sdp_bytes) > MAX_SDP_BYTES or b"\x00" in sdp_bytes:
         raise ValueError("invalid SDP size")
-    validate_sdp(message["sdp"])
+    sanitized_sdp = sanitize_sdp(message["sdp"])
     return {
         "version": 1,
         "type": "offer",
         "session": validate_session(message["session"]),
         "challenge": validate_challenge(message["challenge"]),
-        "sdp": message["sdp"],
+        "sdp": sanitized_sdp,
     }
 
 
-def validate_sdp(sdp: str) -> None:
+def sanitize_sdp(sdp: str) -> str:
     media_sections = [line for line in sdp.splitlines() if line.startswith("m=")]
     if len(media_sections) != 1:
         raise ValueError("offer must contain exactly one media section")
@@ -286,40 +287,105 @@ def validate_sdp(sdp: str) -> None:
         or fields[3] != "webrtc-datachannel"
     ):
         raise ValueError("offer must contain only an SCTP data-channel media section")
-    validate_sdp_candidates(sdp)
+    return sanitize_sdp_candidates(sdp)
 
 
-def validate_sdp_candidates(sdp: str) -> None:
-    for line in sdp.splitlines():
-        if not line.startswith("a=candidate:"):
+def is_allowed_candidate_address(value: str) -> bool:
+    if MDNS_LABEL_RE.fullmatch(value) is not None:
+        return True
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv4Address):
+        return address.is_loopback or any(address in network for network in PRIVATE_IPV4_NETWORKS)
+    if isinstance(address, ipaddress.IPv6Address):
+        return any(address in network for network in PRIVATE_IPV6_NETWORKS)
+    return False
+
+
+def sanitize_candidate_line(line: str) -> str | None:
+    ending = ""
+    content = line
+    if content.endswith("\r\n"):
+        ending, content = "\r\n", content[:-2]
+    elif content.endswith(("\r", "\n")):
+        ending, content = content[-1], content[:-1]
+    prefix = "a=candidate:"
+    if not content.startswith(prefix):
+        return None
+    fields = content[len(prefix) :].split()
+    if len(fields) < 8 or CANDIDATE_FOUNDATION_RE.fullmatch(fields[0]) is None:
+        return None
+    if fields[1] != "1" or fields[2].lower() not in {"udp", "tcp"}:
+        return None
+    if fields[6].lower() != "typ" or fields[7].lower() != "host":
+        return None
+    try:
+        priority = int(fields[3])
+        port = int(fields[5])
+    except ValueError:
+        return None
+    if not 0 <= priority <= 2**31 - 1 or not 1 <= port <= 65535:
+        return None
+    address = fields[4]
+    if not is_allowed_candidate_address(address):
+        return None
+
+    transport = fields[2].lower()
+    safe_extensions: list[str] = []
+    extensions = fields[8:]
+    if len(extensions) % 2:
+        return None
+    seen_extensions: set[str] = set()
+    for index in range(0, len(extensions), 2):
+        name, value = extensions[index].lower(), extensions[index + 1]
+        if name in seen_extensions:
+            return None
+        seen_extensions.add(name)
+        if name in {"generation", "network-id", "network-cost"}:
+            if not value.isdecimal():
+                return None
+            safe_extensions.extend((name, value))
+        elif name == "tcptype":
+            if transport != "tcp" or value.lower() not in {"active", "passive", "so"}:
+                return None
+            safe_extensions.extend((name, value.lower()))
+        # Unknown extensions, including raddr/rport, are stripped.
+    if transport == "tcp" and "tcptype" not in seen_extensions:
+        return None
+    candidate = " ".join(
+        [
+            f"a=candidate:{fields[0]}",
+            fields[1],
+            transport,
+            str(priority),
+            address,
+            str(port),
+            "typ",
+            "host",
+            *safe_extensions,
+        ]
+    )
+    return candidate + ending
+
+
+def sanitize_sdp_candidates(sdp: str) -> str:
+    sanitized: list[str] = []
+    for line in sdp.splitlines(keepends=True):
+        if line.startswith("a=candidate:"):
+            safe_line = sanitize_candidate_line(line)
+            if safe_line is not None:
+                sanitized.append(safe_line)
             continue
-        fields = line[len("a=candidate:") :].split()
-        if len(fields) < 8 or fields[6].lower() != "typ" or fields[7].lower() != "host":
-            raise ValueError("only host ICE candidates are allowed")
-        if fields[2].lower() not in {"udp", "tcp"}:
-            raise ValueError("invalid ICE transport")
-        try:
-            port = int(fields[5])
-        except ValueError as exc:
-            raise ValueError("invalid ICE candidate port") from exc
-        candidate_address = fields[4]
-        if MDNS_LABEL_RE.fullmatch(candidate_address) is None:
-            try:
-                address = ipaddress.ip_address(candidate_address)
-            except ValueError as exc:
-                raise ValueError("ICE candidates must use local addresses or one-label .local mDNS") from exc
-            if isinstance(address, ipaddress.IPv4Address):
-                is_local_address = address.is_loopback or any(address in network for network in PRIVATE_IPV4_NETWORKS)
-            elif isinstance(address, ipaddress.IPv6Address):
-                is_local_address = any(address in network for network in PRIVATE_IPV6_NETWORKS)
-            else:
-                is_local_address = False
-            if not is_local_address:
-                raise ValueError("ICE candidates must use local addresses or one-label .local mDNS")
-        if not 1 <= port <= 65535:
-            raise ValueError("invalid ICE candidate address")
-    # Some Safari builds can omit host candidates from the initial offer.
-    # WebRTC still uses an empty server list, so no STUN/TURN lookup occurs.
+        if line.startswith("a=remote-candidates:"):
+            continue
+        if line.startswith("c="):
+            ending = "\r\n" if line.endswith("\r\n") else line[-1:] if line.endswith(("\r", "\n")) else ""
+            sanitized.append(f"c=IN IP4 0.0.0.0{ending}")
+            continue
+        sanitized.append(line)
+    return "".join(sanitized)
 
 
 class PeerState:
@@ -543,7 +609,8 @@ async def offer(request: web.Request) -> web.Response:
             await peer.setLocalDescription(await peer.createAnswer())
         if peer.localDescription is None:
             raise ValueError("missing local SDP")
-        answer = peer_answer_payload(session, token, peer.localDescription.sdp)
+        answer_sdp = sanitize_sdp(peer.localDescription.sdp)
+        answer = peer_answer_payload(session, token, answer_sdp)
         if len(answer) > MAX_SDP_BYTES + 2048:
             raise ValueError("answer SDP is too large")
         encrypted = encrypt_packet(state.config.key, "answer", answer)

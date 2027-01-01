@@ -190,7 +190,8 @@ function bytesFromMessage(data) {
 }
 
 export class SignalingPilot {
-  constructor({ window, document, navigator, cryptoApi = globalThis.crypto, store, onState = () => {} }) {
+  constructor({ window, document, navigator, cryptoApi = globalThis.crypto, store, onState = () => {}, disconnectGraceMs = 10000,
+    rtcFactory = configuration => new RTCPeerConnection(configuration) }) {
     this.window = window;
     this.document = document;
     this.navigator = navigator;
@@ -202,6 +203,9 @@ export class SignalingPilot {
     this.channel = null;
     this.activeAttempt = null;
     this.resumeTimer = null;
+    this.disconnectTimer = null;
+    this.disconnectGraceMs = disconnectGraceMs;
+    this.rtcFactory = rtcFactory;
     this.attemptContext = null;
     this.generation = 0;
     this.probePassed = false;
@@ -336,7 +340,7 @@ export class SignalingPilot {
       const challenge = readyEvent.data.challenge;
       decodeBase64Url(challenge, 32);
 
-      peer = new RTCPeerConnection({ iceServers: [] });
+      peer = this.rtcFactory({ iceServers: [] });
       this.peer = peer;
       channel = peer.createDataChannel("probe");
       this.channel = channel;
@@ -356,6 +360,9 @@ export class SignalingPilot {
         event.origin === this.pairing.origin && event.source === helper && event.data?.kind === "answer", EVENT_TIMEOUT_MS, signal);
       helper.postMessage({ kind: "offer", envelope }, this.pairing.origin);
       const answerEvent = await answerPromise;
+      // The bridge closes its helper after posting the answer. Stop treating that
+      // expected close as user dismissal before decryption can yield to a timer.
+      clearInterval(closeCheck);
       const message = answerEvent.data;
       if (Object.prototype.hasOwnProperty.call(message, "error")) {
         if (message.error !== true) throw new Error("Invalid relay response");
@@ -402,15 +409,40 @@ export class SignalingPilot {
 
   handlePeerState(peer) {
     if (this.peer !== peer) return;
+    if (peer.connectionState !== "disconnected") this.clearDisconnectGrace(peer);
     if (peer.connectionState === "connected") {
       this.setState(this.probePassed ? "passed" : "connected");
       return;
     }
     if (peer.connectionState === "disconnected") {
       this.setState("recovering");
+      this.startDisconnectGrace(peer);
       return;
     }
     if (peer.connectionState !== "failed" && peer.connectionState !== "closed") return;
+    this.handlePeerFailure(peer);
+  }
+
+  startDisconnectGrace(peer) {
+    if (this.disconnectTimer?.peer === peer) return;
+    this.clearDisconnectGrace();
+    const timer = setTimeout(() => {
+      if (this.disconnectTimer?.peer !== peer) return;
+      this.disconnectTimer = null;
+      if (this.peer === peer && peer.connectionState === "disconnected") this.handlePeerFailure(peer);
+    }, this.disconnectGraceMs);
+    this.disconnectTimer = { peer, timer };
+  }
+
+  clearDisconnectGrace(peer = null) {
+    if (!this.disconnectTimer || (peer && this.disconnectTimer.peer !== peer)) return;
+    clearTimeout(this.disconnectTimer.timer);
+    this.disconnectTimer = null;
+  }
+
+  handlePeerFailure(peer) {
+    if (this.peer !== peer) return;
+    this.clearDisconnectGrace(peer);
     this.disposePeer(peer);
     if (!this.recoveryUsed) {
       this.recoveryUsed = true;
@@ -433,6 +465,7 @@ export class SignalingPilot {
 
   disposePeer(peer) {
     if (this.peer !== peer) return;
+    this.clearDisconnectGrace(peer);
     this.peer = null;
     this.channel = null;
     peer.close();
@@ -470,6 +503,7 @@ export class SignalingPilot {
   async stopConnection() {
     if (this.resumeTimer) clearTimeout(this.resumeTimer);
     this.resumeTimer = null;
+    this.clearDisconnectGrace();
     this.generation += 1;
     if (this.attemptContext) {
       this.attemptContext.controller.abort();
@@ -487,6 +521,7 @@ export class SignalingPilot {
     this.window.removeEventListener("offline", this.boundOffline);
     if (this.resumeTimer) clearTimeout(this.resumeTimer);
     this.resumeTimer = null;
+    this.clearDisconnectGrace();
     this.generation += 1;
     if (this.attemptContext) {
       this.attemptContext.controller.abort();
