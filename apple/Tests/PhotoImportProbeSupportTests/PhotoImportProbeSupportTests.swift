@@ -8,6 +8,18 @@ final class PhotoImportProbeSupportTests: XCTestCase {
         let bytes = try VerifiedProbePNG.load(from: fixtureURL())
         XCTAssertEqual(bytes.count, VerifiedProbePNG.expectedByteCount)
         XCTAssertEqual(sha256(bytes), VerifiedProbePNG.expectedSHA256)
+        XCTAssertEqual(try VerifiedProbePNG.validate(bytes), bytes)
+    }
+
+    func testPinnedPNGDataValidatorRejectsWrongLengthAndDigest() throws {
+        XCTAssertThrowsError(try VerifiedProbePNG.validate(Data(repeating: 0x41, count: 12))) {
+            XCTAssertEqual($0 as? ProbeSupportError, .invalidFixture)
+        }
+        XCTAssertThrowsError(
+            try VerifiedProbePNG.validate(Data(repeating: 0x41, count: VerifiedProbePNG.expectedByteCount))
+        ) {
+            XCTAssertEqual($0 as? ProbeSupportError, .invalidFixture)
+        }
     }
 
     func testFixtureReaderRejectsWrongLengthDigestAndNonRegularFiles() throws {
@@ -133,6 +145,70 @@ final class PhotoImportProbeSupportTests: XCTestCase {
         }
     }
 
+    func testLegacyPendingBlocksRunJournalAfterLockOwnerExits() throws {
+        let directory = try makeJournalDirectory()
+        try leaveLegacyReservationPending(in: directory)
+
+        let runs = try ProbeRunJournal(root: directory)
+        XCTAssertEqual(try runs.acquire(requestID: UUID()), .pending)
+        XCTAssertEqual(try ProbeJournal(directory: directory).reserve(), .pending)
+    }
+
+    func testRunPendingBlocksOtherRunAndLegacyGUIAcrossReload() throws {
+        let directory = try makeJournalDirectory()
+        let firstID = UUID()
+        let secondID = UUID()
+        let runs = try ProbeRunJournal(root: directory)
+
+        do {
+            guard case .acquired = try runs.acquire(requestID: firstID) else {
+                return XCTFail("The first run should acquire the journal")
+            }
+            XCTAssertEqual(try runs.acquire(requestID: secondID), .pending)
+            XCTAssertEqual(try ProbeJournal(directory: directory).reserve(), .pending)
+        }
+
+        let reloaded = try ProbeRunJournal(root: directory)
+        XCTAssertEqual(try reloaded.acquire(requestID: firstID), .pending)
+        XCTAssertEqual(try reloaded.acquire(requestID: secondID), .pending)
+    }
+
+    func testCompletedRunIsIdempotentAndDistinctRunCanProceed() throws {
+        let directory = try makeJournalDirectory()
+        let runs = try ProbeRunJournal(root: directory)
+        let requestID = UUID()
+
+        do {
+            guard case .acquired(let reservation) = try runs.acquire(requestID: requestID) else {
+                return XCTFail("The new request should acquire the journal")
+            }
+            try reservation.markImported()
+        }
+
+        let reloaded = try ProbeRunJournal(root: directory)
+        XCTAssertEqual(try reloaded.acquire(requestID: requestID), .alreadyImported)
+        do {
+            guard case .acquired = try reloaded.acquire(requestID: UUID()) else {
+                return XCTFail("A distinct request should be accepted after success")
+            }
+        }
+    }
+
+    func testMalformedRunMarkerFailsClosed() throws {
+        let directory = try makeJournalDirectory()
+        _ = try ProbeRunJournal(root: directory)
+        let requestID = UUID()
+        let marker = directory.appendingPathComponent(
+            "photo-import-probe.run.\(requestID.uuidString.lowercased()).pending"
+        )
+        try Data("not-a-reservation".utf8).write(to: marker)
+        XCTAssertEqual(marker.path.withCString { chmod($0, mode_t(0o600)) }, 0)
+
+        XCTAssertThrowsError(try ProbeRunJournal(root: directory).acquire(requestID: UUID())) {
+            XCTAssertEqual($0 as? ProbeSupportError, .corruptJournal)
+        }
+    }
+
     private func fixtureURL() -> URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -155,6 +231,12 @@ final class PhotoImportProbeSupportTests: XCTestCase {
     private func makeJournalDirectory() throws -> URL {
         let parent = try makeTemporaryDirectory()
         return parent.appendingPathComponent("journal", isDirectory: true)
+    }
+
+    private func leaveLegacyReservationPending(in directory: URL) throws {
+        guard case .reserved = try ProbeJournal(directory: directory).reserve() else {
+            throw ProbeSupportError.unavailable
+        }
     }
 
     private func sha256(_ data: Data) -> String {
