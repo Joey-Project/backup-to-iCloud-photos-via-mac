@@ -161,15 +161,28 @@ func createTemporaryFile(in directory: URL, prefix: String) throws -> (URL, Int3
     throw StorageError.unavailable
 }
 
-func publishNoReplace(temporary: URL, destination: URL) throws {
+func publishNoReplace(
+    temporary: URL,
+    destination: URL,
+    afterLinkBeforeDirectorySync: (() throws -> Void)? = nil
+) throws {
     guard link(temporary.path, destination.path) == 0 else {
         throw FileSystemFailure(code: errno)
     }
+    try afterLinkBeforeDirectorySync?()
     try synchronizeDirectory(destination.deletingLastPathComponent())
     guard unlink(temporary.path) == 0 else {
         throw FileSystemFailure(code: errno)
     }
     try synchronizeDirectory(temporary.deletingLastPathComponent())
+}
+
+func synchronizePublishedFileEntry(
+    at url: URL,
+    beforeDirectorySync: (() throws -> Void)? = nil
+) throws {
+    try beforeDirectorySync?()
+    try synchronizeDirectory(url.deletingLastPathComponent())
 }
 
 func removeTemporaryFile(_ url: URL?) {

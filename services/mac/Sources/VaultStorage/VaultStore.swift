@@ -9,6 +9,10 @@ private let localOwnerID = "local-fixture"
 enum StorageFaultPoint: Hashable {
     case beforeChunkDirectoryParentSync
     case beforeObjectDirectoryParentSync
+    case afterChunkLinkBeforeDirectorySync
+    case afterObjectLinkBeforeDirectorySync
+    case beforeChunkRecoveryDirectorySync
+    case beforeObjectRecoveryDirectorySync
     case afterChunkPublication
     case afterObjectPublication
 }
@@ -228,6 +232,9 @@ public actor VaultStore {
             if try pathExists(destination) {
                 let orphan = try inspectFile(at: destination)
                 if orphan.size == Int64(expectedSize), orphan.sha256 == digest {
+                    try synchronizePublishedFileEntry(at: destination) {
+                        try self.faultInjector?.hit(.beforeChunkRecoveryDirectorySync)
+                    }
                     try recordChunk(uploadID: uploadID, index: index, size: expectedSize, sha256: digest)
                     return ChunkAck(index: index)
                 }
@@ -252,7 +259,13 @@ public actor VaultStore {
                 throw FileSystemFailure(code: errno)
             }
             descriptorOpen = false
-            try publishNoReplace(temporary: temporary, destination: destination)
+            try publishNoReplace(
+                temporary: temporary,
+                destination: destination,
+                afterLinkBeforeDirectorySync: {
+                    try self.faultInjector?.hit(.afterChunkLinkBeforeDirectorySync)
+                }
+            )
             try faultInjector?.hit(.afterChunkPublication)
             try recordChunk(uploadID: uploadID, index: index, size: expectedSize, sha256: digest)
             return ChunkAck(index: index)
@@ -365,15 +378,27 @@ public actor VaultStore {
                     try markIntegrityFailure(uploadID)
                     throw StorageError.integrityFailure
                 }
+                try synchronizePublishedFileEntry(at: finalURL) {
+                    try self.faultInjector?.hit(.beforeObjectRecoveryDirectorySync)
+                }
             } else {
                 do {
-                    try publishNoReplace(temporary: temporary, destination: finalURL)
+                    try publishNoReplace(
+                        temporary: temporary,
+                        destination: finalURL,
+                        afterLinkBeforeDirectorySync: {
+                            try self.faultInjector?.hit(.afterObjectLinkBeforeDirectorySync)
+                        }
+                    )
                     try faultInjector?.hit(.afterObjectPublication)
                 } catch let failure as FileSystemFailure where failure.code == EEXIST {
                     let existing = try inspectStoredFile(finalURL, expectedSize: Int64(upload.size))
                     guard existing.sha256 == upload.sha256 else {
                         try markIntegrityFailure(uploadID)
                         throw StorageError.integrityFailure
+                    }
+                    try synchronizePublishedFileEntry(at: finalURL) {
+                        try self.faultInjector?.hit(.beforeObjectRecoveryDirectorySync)
                     }
                 }
             }

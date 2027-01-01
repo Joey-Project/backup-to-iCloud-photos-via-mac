@@ -198,6 +198,49 @@ final class VaultStorageTests: XCTestCase {
         XCTAssertNotNil(durable.receipt)
     }
 
+    func testRecoveredChunkAndObjectLinksSyncBeforeAcknowledgementOrReceipt() async throws {
+        let root = try makeRoot()
+        let bytes = Data("synthetic-publication-window".utf8)
+        let digest = sha256(bytes)
+        let injector = StorageFaultInjector(failingOnceAt: [
+            .afterChunkLinkBeforeDirectorySync,
+            .beforeChunkRecoveryDirectorySync,
+            .afterObjectLinkBeforeDirectorySync,
+            .beforeObjectRecoveryDirectorySync
+        ])
+        var store: VaultStore? = try VaultStore(root: root, faultInjector: injector)
+        let created = try await store!.create(requestId: UUID(), sha256: digest, size: bytes.count)
+
+        await assertStorageError(.unavailable) {
+            _ = try await store!.putChunk(uploadID: created.uploadId, index: 0, data: bytes)
+        }
+        store = nil
+        store = try VaultStore(root: root, faultInjector: injector)
+        await assertStorageError(.unavailable) {
+            _ = try await store!.putChunk(uploadID: created.uploadId, index: 0, data: bytes)
+        }
+        let unacknowledged = try await store!.status(uploadID: created.uploadId)
+        XCTAssertEqual(unacknowledged.received, [])
+        _ = try await store!.putChunk(uploadID: created.uploadId, index: 0, data: bytes)
+        store = nil
+
+        store = try VaultStore(root: root, faultInjector: injector)
+        await assertStorageError(.unavailable) {
+            _ = try await store!.commit(uploadID: created.uploadId)
+        }
+        store = nil
+        store = try VaultStore(root: root, faultInjector: injector)
+        await assertStorageError(.unavailable) {
+            _ = try await store!.commit(uploadID: created.uploadId)
+        }
+        let uncommitted = try await store!.status(uploadID: created.uploadId)
+        XCTAssertEqual(uncommitted.state, .receiving)
+        XCTAssertNil(uncommitted.receipt)
+        let durable = try await store!.commit(uploadID: created.uploadId)
+        XCTAssertEqual(durable.state, .durable)
+        XCTAssertNotNil(durable.receipt)
+    }
+
     func testMissingChunksStayUnverifiedAndCorruptCommittedObjectsAreErrors() async throws {
         let root = try makeRoot()
         let store = try VaultStore(root: root)
