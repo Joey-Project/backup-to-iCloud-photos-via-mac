@@ -15,6 +15,8 @@ enum PhotoImportProbeCLI {
     private enum Command {
         case verifyFixture
         case importFixture(UUID)
+        case verifyExport(String)
+        case importExport(String)
         case authorizePhotos
         case invalid
     }
@@ -26,6 +28,10 @@ enum PhotoImportProbeCLI {
             return verifyFixture()
         case .importFixture(let runID):
             return await importFixture(runID: runID)
+        case .verifyExport(let manifest):
+            return verifyExport(manifestJSON: manifest)
+        case .importExport(let manifest):
+            return await importExport(manifestJSON: manifest)
         case .authorizePhotos:
             return await authorizePhotos()
         case .invalid:
@@ -43,6 +49,10 @@ enum PhotoImportProbeCLI {
             return .verifyFixture
         case "--authorize-photos" where arguments.count == 1:
             return .authorizePhotos
+        case "--verify-export" where arguments.count == 2:
+            return .verifyExport(arguments[1])
+        case "--import-export" where arguments.count == 2:
+            return .importExport(arguments[1])
         case "--import-fixture" where arguments.count == 2:
             guard let runID = UUID(uuidString: arguments[1]),
                   runID.uuidString.caseInsensitiveCompare(arguments[1]) == .orderedSame else {
@@ -52,6 +62,107 @@ enum PhotoImportProbeCLI {
         default:
             return .invalid
         }
+    }
+
+    private static func verifyExport(manifestJSON: String) -> Int32 {
+        do {
+            let manifest = try VerifiedVaultExport.parse(manifestJSON)
+            try manifest.verify(source: .standardInput)
+            return exportResult(command: "verify-export", manifest: manifest, status: "VERIFIED", exitCode: 0)
+        } catch VaultExportError.invalidMetadata {
+            return exportError(command: "verify-export", error: "invalid_manifest", exitCode: exitInvalidFixture)
+        } catch VaultExportError.invalidContent {
+            return exportError(command: "verify-export", error: "export_mismatch", exitCode: exitInvalidFixture)
+        } catch {
+            return exportError(command: "verify-export", error: "input_unavailable", exitCode: exitIO)
+        }
+    }
+
+    private static func importExport(manifestJSON: String) async -> Int32 {
+        guard isAuthorizedTestAccount() else {
+            return exportError(command: "import-export", error: "account_mismatch", exitCode: exitPolicy)
+        }
+        guard !ProbePhotoLibrary.hasReadWriteAuthorization else {
+            return exportError(command: "import-export", error: "read_write_access_granted", exitCode: exitPolicy)
+        }
+        guard ProbePhotoLibrary.addOnlyAuthorizationStatus() == .authorized else {
+            return exportError(command: "import-export", error: "add_only_access_not_granted", exitCode: exitPolicy)
+        }
+
+        let manifest: VerifiedVaultExport
+        do {
+            manifest = try VerifiedVaultExport.parse(manifestJSON)
+        } catch {
+            return exportError(command: "import-export", error: "invalid_manifest", exitCode: exitInvalidFixture)
+        }
+
+        let staged: StagedVaultOriginal
+        do {
+            staged = try manifest.stage(source: .standardInput, in: FileManager.default.temporaryDirectory)
+        } catch VaultExportError.invalidContent {
+            return exportError(command: "import-export", error: "export_mismatch", exitCode: exitInvalidFixture)
+        } catch {
+            return exportError(command: "import-export", error: "input_unavailable", exitCode: exitIO)
+        }
+        defer { try? FileManager.default.removeItem(at: staged.directory) }
+
+        let media: VaultOriginalMedia
+        do {
+            media = try await ProbePhotoLibrary.identifyVaultOriginal(at: staged.url)
+        } catch VaultOriginalMediaError.unsupported {
+            return exportError(command: "import-export", error: "unsupported_media", exitCode: exitInvalidFixture, manifest: manifest)
+        } catch {
+            return exportError(command: "import-export", error: "media_unreadable", exitCode: exitIO, manifest: manifest)
+        }
+
+        do {
+            let journal = try ProbeRunJournal(root: journalDirectory())
+            switch try journal.acquire(export: manifest) {
+            case .alreadyImported:
+                return exportResult(command: "import-export", manifest: manifest, status: "IMPORTED", exitCode: 0)
+            case .pending:
+                return exportError(command: "import-export", error: "run_unresolved", exitCode: exitUnresolved, manifest: manifest)
+            case .acquired(let reservation):
+                let succeeded = await ProbePhotoLibrary.importVerifiedVaultOriginal(
+                    at: staged.url,
+                    media: media,
+                    originalFilename: "Photo-Vault-\(manifest.objectID.uuidString.lowercased()).\(media.filenameExtension)"
+                )
+                guard succeeded else {
+                    return exportError(command: "import-export", error: "photokit_completion_unresolved", exitCode: exitUnresolved, manifest: manifest)
+                }
+                do {
+                    try reservation.markImported()
+                } catch {
+                    return exportError(command: "import-export", error: "journal_commit_unresolved", exitCode: exitUnresolved, manifest: manifest)
+                }
+                return exportResult(command: "import-export", manifest: manifest, status: "IMPORTED", exitCode: 0)
+            }
+        } catch {
+            return exportError(command: "import-export", error: "import_unresolved", exitCode: exitUnresolved, manifest: manifest)
+        }
+    }
+
+    private static func exportResult(command: String, manifest: VerifiedVaultExport, status: String, exitCode: Int32) -> Int32 {
+        emit([
+            "command": command,
+            "objectId": manifest.objectID.uuidString.lowercased(),
+            "sha256": manifest.sha256,
+            "size": manifest.size,
+            "status": status,
+            "uploadId": manifest.uploadID.uuidString.lowercased()
+        ], exitCode: exitCode)
+    }
+
+    private static func exportError(command: String, error: String, exitCode: Int32, manifest: VerifiedVaultExport? = nil) -> Int32 {
+        var result: [String: Any] = ["command": command, "error": error, "status": "ERROR"]
+        if let manifest {
+            result["objectId"] = manifest.objectID.uuidString.lowercased()
+            result["uploadId"] = manifest.uploadID.uuidString.lowercased()
+            result["sha256"] = manifest.sha256
+            result["size"] = manifest.size
+        }
+        return emit(result, exitCode: exitCode)
     }
 
     private static func verifyFixture() -> Int32 {

@@ -393,6 +393,8 @@ public struct ProbeRunReservation: Equatable, Sendable {
 public struct ProbeRunJournal: Sendable {
     fileprivate static let markerPrefix = "home-photo-vault-probe-run-v1:"
     fileprivate static let markerFilePrefix = "photo-import-probe.run."
+    private static let exportBindingPrefix = "photo-import-probe.object."
+    private static let exportBindingTextPrefix = "home-photo-vault-export-binding-v1:"
 
     private let directory: URL
 
@@ -404,6 +406,10 @@ public struct ProbeRunJournal: Sendable {
     public func acquire(requestID: UUID) throws -> ProbeRunAcquireResult {
         guard let lock = try ProbeJournalLock.acquire(in: directory) else {
             return .pending
+        }
+
+        guard try Self.readExportBinding(for: requestID, in: directory) == nil else {
+            throw ProbeSupportError.corruptJournal
         }
 
         let legacyJournal = try ProbeJournal(directory: directory)
@@ -436,6 +442,71 @@ public struct ProbeRunJournal: Sendable {
         return .acquired(reservation)
     }
 
+    /// Acquires the durable import slot identified by the receiver object ID.
+    /// The upload ID is deliberately excluded so an identical receiver object
+    /// remains the same import across separate upload requests.
+    public func acquire(export: VerifiedVaultExport) throws -> ProbeRunAcquireResult {
+        let objectID = export.objectID
+        let expectedBinding = ExportBinding(sha256: export.sha256, size: export.size)
+        guard let lock = try ProbeJournalLock.acquire(in: directory) else {
+            return .pending
+        }
+
+        let legacyJournal = try ProbeJournal(directory: directory)
+        let legacyState = try legacyJournal.readState()
+        let runStates = try Self.readRunStates(in: directory)
+        let existingBinding = try Self.readExportBinding(for: objectID, in: directory)
+        if let existingBinding, existingBinding != expectedBinding {
+            throw ProbeSupportError.corruptJournal
+        }
+        if existingBinding == nil, runStates[objectID] != nil {
+            // A pre-binding run with this UUID cannot prove it imported this object.
+            throw ProbeSupportError.corruptJournal
+        }
+        if existingBinding != nil, runStates[objectID] == .imported {
+            return .alreadyImported
+        }
+        if runStates[objectID] == .pending {
+            return .pending
+        }
+        if legacyState == .pending || runStates.values.contains(.pending) {
+            return .pending
+        }
+
+        if existingBinding == nil {
+            do {
+                try legacyJournal.publishMarker(
+                    Self.exportBindingBytes(objectID: objectID, binding: expectedBinding),
+                    to: Self.exportBindingURL(id: objectID, in: directory)
+                )
+            } catch is MarkerAlreadyExists {
+                guard try Self.readExportBinding(for: objectID, in: directory) == expectedBinding else {
+                    throw ProbeSupportError.corruptJournal
+                }
+            }
+        }
+
+        let reservation = ProbeRunReservation(id: objectID, directory: directory, lock: lock)
+        let pendingURL = ProbeRunReservation.markerURL(id: objectID, state: "pending", in: directory)
+        do {
+            try legacyJournal.publishMarker(
+                ProbeJournal.markerBytes(objectID, prefix: Self.markerPrefix),
+                to: pendingURL
+            )
+        } catch is MarkerAlreadyExists {
+            switch try Self.readRunStates(in: directory)[objectID] {
+            case .imported:
+                guard try Self.readExportBinding(for: objectID, in: directory) == expectedBinding else {
+                    throw ProbeSupportError.corruptJournal
+                }
+                return .alreadyImported
+            case .pending: return .pending
+            case nil: throw ProbeSupportError.unavailable
+            }
+        }
+        return .acquired(reservation)
+    }
+
     fileprivate static func hasUnresolvedRun(in directory: URL) throws -> Bool {
         try readRunStates(in: directory).values.contains(.pending)
     }
@@ -443,6 +514,76 @@ public struct ProbeRunJournal: Sendable {
     private enum RunState: Equatable {
         case pending
         case imported
+    }
+
+    private struct ExportBinding: Equatable {
+        let sha256: String
+        let size: Int
+    }
+
+    private static func exportBindingURL(id: UUID, in directory: URL) -> URL {
+        directory.appendingPathComponent(
+            "\(exportBindingPrefix)\(id.uuidString.lowercased()).binding",
+            isDirectory: false
+        )
+    }
+
+    private static func exportBindingBytes(objectID: UUID, binding: ExportBinding) -> Data {
+        Data("\(exportBindingTextPrefix)\(objectID.uuidString.lowercased()):\(binding.sha256):\(binding.size)\n".utf8)
+    }
+
+    private static func readExportBinding(for objectID: UUID, in directory: URL) throws -> ExportBinding? {
+        let url = exportBindingURL(id: objectID, in: directory)
+        let path = ProbeJournal.path(url)
+        var linkMetadata = stat()
+        if lstat(path, &linkMetadata) != 0 {
+            if errno == ENOENT { return nil }
+            throw ProbeSupportError.unavailable
+        }
+        guard (linkMetadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw ProbeSupportError.corruptJournal
+        }
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { throw ProbeSupportError.unavailable }
+        defer { close(descriptor) }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0 else { throw ProbeSupportError.unavailable }
+        guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              metadata.st_uid == getuid(),
+              (metadata.st_mode & mode_t(0o777)) == mode_t(0o600),
+              metadata.st_size > 0,
+              metadata.st_size <= 256 else {
+            throw ProbeSupportError.corruptJournal
+        }
+
+        var bytes = Data()
+        var buffer = [UInt8](repeating: 0, count: 257)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw ProbeSupportError.unavailable
+            }
+            guard bytes.count + count <= 256 else { throw ProbeSupportError.corruptJournal }
+            bytes.append(contentsOf: buffer.prefix(count))
+        }
+        guard let text = String(data: bytes, encoding: .utf8),
+              text.hasPrefix(exportBindingTextPrefix), text.hasSuffix("\n") else {
+            throw ProbeSupportError.corruptJournal
+        }
+        let fields = text.dropFirst(exportBindingTextPrefix.count).dropLast().split(separator: ":", omittingEmptySubsequences: false)
+        guard fields.count == 3,
+              let recordedID = UUID(uuidString: String(fields[0])),
+              recordedID == objectID,
+              String(fields[0]) == objectID.uuidString.lowercased(),
+              fields[1].count == 64,
+              fields[1].allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }),
+              let size = Int(fields[2]), size > 0, size <= VerifiedVaultExport.maximumSize,
+              String(size) == fields[2] else {
+            throw ProbeSupportError.corruptJournal
+        }
+        return ExportBinding(sha256: String(fields[1]), size: size)
     }
 
     private static func readRunStates(in directory: URL) throws -> [UUID: RunState] {

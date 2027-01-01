@@ -177,6 +177,14 @@ test('the signed Photos probe verifies the recovered synthetic upload without op
   assert.deepEqual(verification, {
     command: 'verify-fixture', status: 'VERIFIED', sha256: expected.sha256, bytes: expected.size,
   });
+  const exported = JSON.parse(execFileSync(process.env.PHOTO_IMPORT_PROBE_BIN,
+    ['--verify-export', JSON.stringify(recovered.manifest)], { input: bytes, encoding: 'utf8', timeout: 8000 }));
+  assert.equal(exported.status, 'VERIFIED');
+  assert.equal(exported.command, 'verify-export');
+  assert.equal(exported.uploadId.toLowerCase(), upload.uploadId.toLowerCase());
+  assert.equal(exported.objectId.toLowerCase(), objectId.toLowerCase());
+  assert.equal(exported.sha256, expected.sha256);
+  assert.equal(exported.size, expected.size);
 });
 
 function bitmap(pixel) {
