@@ -151,6 +151,53 @@ shasum -a 256 "$probe"
 sudo -n -H -u photovault-test -- "$probe" --verify-fixture < "$recovered_png"
 ```
 
+## Import a verified Vault export
+
+Take the upload ID from a PWA task with a verified durable receipt. Export
+that upload from the LAN vault into a fresh local directory. The receiver
+verifies the complete original again, publishes it without replacement, and
+prints a manifest. Use a manifest produced by this export command.
+
+```sh
+handoff="$(mktemp -d /private/tmp/pv-photos.XXXXXXXX)"
+services/mac/.build/debug/VaultReceiver export-lan \
+  --owner-id "$owner" --data-root "$vault_root" \
+  "$upload_id" "$handoff/original" --json > "$handoff/export.json"
+```
+
+Run the signed `PhotoImportProbe` executable with the manifest as one
+argument and the original on standard input. Both commands stream the
+original and check the full SHA-256 and exact length. The importer keeps the
+verified file in private staging until PhotoKit completes. Run
+`--verify-export` from the build account. For `--import-export`, make just
+the verified original and manifest available to the authorized test account and
+run the command from that account's existing login session.
+
+```sh
+export_manifest="$(cat "$handoff/export.json")"
+"$probe" --verify-export "$export_manifest" < "$handoff/original"
+"$probe" --import-export "$export_manifest" < "$handoff/original"
+```
+
+The importer identifies photos and supported video files before adding them
+to the isolated System Photo Library. The Photos change request uses the
+verified staged file directly. Import requires the existing add-only grant.
+If a rebuild changes the application's signing requirement, authorize that
+build once in the test account. Keep the authorized bundle in place between
+runs.
+
+The `objectId` in the export identifies the import job. The journal records
+the digest and length that belong to it. An unchanged selection can produce
+a different `uploadId` for the same object. If that object was
+already imported, the CLI reports `IMPORTED` again without creating another
+asset. An unresolved attempt blocks further submissions until the operator
+reconciles the isolated library.
+
+For acceptance, import a generated photo, run the same import again, and
+confirm one matching asset in the isolated library. Export its unmodified
+original and compare it byte for byte with `$handoff/original`. Record the
+local Photos result separately from iCloud.com read-back.
+
 ## Test the probe's file and journal checks
 
 The hostless tests verify the pinned input and journal without launching Photos

@@ -56,7 +56,7 @@ published to the HTTPS frontend. The Cloudflare upload API remains fixture-only.
 
 Write bounded chunks to staging on the object volume. Synchronize bytes and directories around no-replace publication, then record the chunk before acknowledging it. Assemble in index order, independently verify length and SHA-256, durably publish without replacement, and commit the object and upload ledger rows before returning a signed receipt. If the process stops between file publication and SQLite commit, recover only an exact verified object. Expose missing or corrupt committed objects as errors. Retain failed records, never delete committed objects automatically, and keep local verification and export separate from the HTTP service.
 
-Run a separate native importer only in an explicitly authorized isolated test account with synthetic media. Prove `.addOnly` on actual macOS, operate on a verified local copy, and record import results independently. An ambiguous PhotoKit side effect must be reconciled before a repeat. No Photos or iCloud result is inferred from the upload receipt.
+Run a separate native importer only in an explicitly authorized isolated test account with synthetic media. Use the [verified Vault export](isolated-photos-import.md#import-a-verified-vault-export) as the input. The importer rechecks length and SHA-256 from the export manifest before submitting the staged file to PhotoKit. It journals the deduplicated object ID so another upload observation of the same original does not create another Photos asset. Prove `.addOnly` on actual macOS and record import results independently. An ambiguous PhotoKit side effect must be reconciled before a repeat. No Photos or iCloud result is inferred from the upload receipt.
 
 ## Regression evidence
 
