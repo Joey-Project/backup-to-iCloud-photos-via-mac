@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#152737">
+    <link rel="manifest" href="./manifest.webmanifest">
+    <link rel="stylesheet" href="./styles.css">
+    <title>Home Photo Vault LAN probe</title>
+  </head>
+  <body>
+    <main>
+      <header>
+        <p class="eyebrow">Home Photo Vault · LAN pilot</p>
+        <h1>Signaling probe</h1>
+        <p class="notice">This pilot checks encrypted WebRTC signaling and sends one fixed synthetic probe. It does not select or upload photos and does not access Photos or iCloud.</p>
+      </header>
+
+      <section aria-labelledby="pairing-heading">
+        <h2 id="pairing-heading">Pair this browser</h2>
+        <form id="pairing-form" autocomplete="off">
+          <label for="relay-host">Mac relay hostname</label>
+          <input id="relay-host" name="host" type="text" inputmode="url" placeholder="mac-name.local" required spellcheck="false" autocapitalize="none">
+
+          <label for="relay-port">Port</label>
+          <input id="relay-port" name="port" type="number" min="1" max="65535" inputmode="numeric" placeholder="8443" required>
+
+          <label for="shared-key">32-byte pairing key (base64url, without padding)</label>
+          <input id="shared-key" name="key" type="password" autocomplete="new-password" autocapitalize="none" spellcheck="false" required>
+
+          <button type="submit">Save pairing and try once</button>
+        </form>
+        <button id="clear-pairing" class="secondary" type="button" hidden>Clear pairing</button>
+      </section>
+
+      <section aria-labelledby="connection-heading">
+        <h2 id="connection-heading">Connection</h2>
+        <p id="status" class="status" role="status" aria-live="polite">Loading saved pairing…</p>
+        <button id="connect" type="button" hidden>Open Mac relay and retry</button>
+        <p class="small">If Safari blocks the automatic attempt, use the button once. The relay opens in a helper window for this signaling check.</p>
+      </section>
+
+      <details>
+        <summary>What this verifies</summary>
+        <p>The browser and Mac derive separate AES-GCM keys from the pairing secret, authenticate an offer and answer, then exchange the fixed 22-byte probe over a direct data channel. The key is cleared from this form after pairing and is never sent to the relay.</p>
+      </details>
+    </main>
+    <script type="module" src="./client.mjs"></script>
+  </body>
+</html>
