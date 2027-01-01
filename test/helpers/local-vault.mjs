@@ -92,9 +92,16 @@ export async function createLocalVault(t) {
 
   async function exportOriginal(uploadId, filename) {
     const destination = join(scratch, filename);
-    await run(binary, ['export', uploadId, destination], { ...options, timeout: 10000 });
+    const { stdout } = await run(binary, ['export', uploadId, destination], { ...options, timeout: 10000 });
+    if (stdout !== 'EXPORTED\n') throw new Error('Unexpected legacy export response');
     return destination;
   }
 
-  return { get origin() { return origin; }, token, scratch, request, start, stop, exportOriginal };
+  async function exportWithManifest(uploadId, filename) {
+    const destination = join(scratch, filename);
+    const { stdout } = await run(binary, ['export', uploadId, destination, '--json'], { ...options, timeout: 10000 });
+    return { destination, manifest: JSON.parse(stdout) };
+  }
+
+  return { get origin() { return origin; }, token, scratch, request, start, stop, exportOriginal, exportWithManifest };
 }

@@ -96,6 +96,13 @@ public struct UploadStatus: Codable, Equatable, Sendable {
     }
 }
 
+public struct VerifiedExport: Codable, Equatable, Sendable {
+    public let uploadId: UUID
+    public let objectId: UUID
+    public let sha256: String
+    public let size: Int
+}
+
 public struct ChunkAck: Codable, Equatable, Sendable {
     public let index: Int
 

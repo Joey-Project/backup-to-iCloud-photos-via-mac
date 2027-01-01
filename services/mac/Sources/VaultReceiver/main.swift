@@ -33,7 +33,8 @@ enum VaultReceiverCommand {
                 try await serve()
             }
         case "export", "export-access":
-            guard arguments.count == 3 else {
+            let jsonOutput = arguments.count == 4 && arguments[3] == "--json"
+            guard arguments.count == 3 || jsonOutput else {
                 throw CLIError.invalidArguments
             }
             let rawUploadID = arguments[1]
@@ -51,8 +52,14 @@ enum VaultReceiverCommand {
             } else {
                 store = try VaultStore(root: URL(fileURLWithPath: rootPath, isDirectory: true))
             }
-            try await store.export(uploadID: uploadID, to: URL(fileURLWithPath: targetPath))
-            print("EXPORTED")
+            let original = try await store.export(uploadID: uploadID, to: URL(fileURLWithPath: targetPath))
+            if jsonOutput {
+                var output = try JSONEncoder().encode(original)
+                output.append(0x0A)
+                try FileHandle.standardOutput.write(contentsOf: output)
+            } else {
+                print("EXPORTED")
+            }
         default:
             throw CLIError.invalidArguments
         }

@@ -31,13 +31,18 @@ Photos read/write access is already authorized for the app.
    ```bash
    read -r upload_id
    probe_output_dir="$(mktemp -d)"
-   "$VAULT_RECEIVER_BIN" export "$upload_id" "$probe_output_dir/recovered-probe.png"
+   "$VAULT_RECEIVER_BIN" export "$upload_id" "$probe_output_dir/recovered-probe.png" --json \
+     > "$probe_output_dir/export.json"
    cmp test/fixtures/photo-import-probe.png "$probe_output_dir/recovered-probe.png"
    shasum -a 256 "$probe_output_dir/recovered-probe.png"
    ```
 
    The file is exactly 475 bytes and has SHA-256
    `d5a71e8d89040b8861be4ccb7e224beaafbc691a8b0920176a39018dd471d70f`.
+   For the Access pilot, use `export-access` with that receiver's existing
+   environment instead of `export`. The local JSON manifest is emitted only
+   after the receiver verifies and publishes the export without replacement.
+   The manifest records `uploadId`, `objectId`, `sha256`, and `size`.
 
 2. Generate the project and build the standalone probe from the repository root.
    The command uses a local ad hoc signature.
@@ -107,19 +112,22 @@ cat "$authorize_log"
 
 Continue when the JSON result reports `AUTHORIZED`.
 
-Mint a UUID for the test and keep it with the evidence. Invoke the import
-from the test account's terminal.
+Use the `objectId` in the verified export manifest as the run UUID in automated
+tests. Unchanged bytes can produce another upload ID while retaining the same
+object ID, so this preserves a single import intent for that object. Record the
+run UUID with the evidence. Invoke the import from the test account's terminal.
 
 ```bash
-run_id="$(uuidgen)"
+read -r run_id
 "$probe" --import-fixture "$run_id" < "$recovered_png"
 ```
 
 Reuse that UUID to query the outcome through an idempotent retry. A completed
 UUID reports `IMPORTED` without inserting another asset. An unresolved import
 blocks further submissions and needs reconciliation in the isolated Photos
-app. Assign a fresh UUID only for a deliberate new test. Export the new
-asset's unmodified original from Photos and compare bytes as above.
+app. For a previous manual trial, keep using the UUID recorded for that trial.
+Assign a fresh UUID only for a deliberate new physical import test. Export the
+new asset's unmodified original from Photos and compare bytes as above.
 
 The CLI exits with 0 for a successful result, 64 for invalid arguments, 65
 for a fixture mismatch, 74 for an input or output error, 75 for an unresolved
@@ -160,6 +168,15 @@ From the build account, run the signed command-line smoke tests with
 
 ```bash
 PHOTO_IMPORT_PROBE_BIN="$probe" node --test test/photo-import-probe.node-test.mjs
+```
+
+To test the handoff without opening Photos, build the PWA and set
+`VAULT_RECEIVER_BIN` as in the receiver setup. The test sends the local
+receiver's verified export to the signed probe's verifier.
+
+```bash
+PHOTO_IMPORT_PROBE_BIN="$probe" \
+  node --test --test-name-pattern='signed Photos probe' test/local-upload.node-test.mjs
 ```
 
 [accounts]: https://support.apple.com/en-gb/guide/mac-help/mchl3e281fc9/mac

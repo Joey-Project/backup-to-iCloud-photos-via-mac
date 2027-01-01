@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -108,7 +109,8 @@ test('local receiver resumes, verifies, deduplicates, and restores complete orig
   await success(await put(nextRoute, 0, editedBytes.subarray(0, next.chunkSize)));
   await success(await put(nextRoute, 1, editedBytes.subarray(next.chunkSize)));
   const nextReceipt = await success(await vault.request(`${nextRoute}/commit`, commit));
-  assert.notEqual(await verifyReceipt(nextReceipt, session, edited), objectId);
+  const editedObjectId = await verifyReceipt(nextReceipt, session, edited);
+  assert.notEqual(editedObjectId, objectId);
 
   const bad = { ...manifest(Buffer.from('x')), sha256: '0'.repeat(64) };
   const invalid = await success(await vault.request('/uploads', json(bad)));
@@ -131,11 +133,50 @@ test('local receiver resumes, verifies, deduplicates, and restores complete orig
   assert.equal((await vault.request(`${stagingRoute}/commit`, commit)).status, 422);
 
   await vault.stop();
-  const originalExport = await vault.exportOriginal(upload.uploadId, 'original.bin');
-  assert.deepEqual(await readFile(originalExport), bytes);
-  await assert.rejects(vault.exportOriginal(next.uploadId, 'original.bin'));
-  assert.deepEqual(await readFile(originalExport), bytes);
-  assert.deepEqual(await readFile(await vault.exportOriginal(next.uploadId, 'edited.bin')), editedBytes);
+  const firstExport = await vault.exportWithManifest(upload.uploadId, 'original.bin');
+  const repeatExport = await vault.exportWithManifest(observation.uploadId, 'repeated.bin');
+  const editExport = await vault.exportWithManifest(next.uploadId, 'edited.bin');
+  assert.deepEqual(firstExport.manifest, { uploadId: upload.uploadId, objectId, sha256: original.sha256, size: bytes.length });
+  assert.deepEqual(repeatExport.manifest, { ...firstExport.manifest, uploadId: observation.uploadId });
+  assert.deepEqual(editExport.manifest, {
+    uploadId: next.uploadId, objectId: editedObjectId, sha256: edited.sha256, size: editedBytes.length,
+  });
+  assert.deepEqual(await readFile(firstExport.destination), bytes);
+  assert.deepEqual(await readFile(repeatExport.destination), bytes);
+  assert.deepEqual(await readFile(editExport.destination), editedBytes);
+  await assert.rejects(vault.exportWithManifest(next.uploadId, 'original.bin'), { stdout: '' });
+  await assert.rejects(vault.exportWithManifest(staging.uploadId, 'incomplete.bin'), { stdout: '' });
+  assert.deepEqual(await readFile(firstExport.destination), bytes);
+});
+
+test('the signed Photos probe verifies the recovered synthetic upload without opening Photos', {
+  skip: !(process.env.VAULT_RECEIVER_BIN && process.env.PHOTO_IMPORT_PROBE_BIN) &&
+    'Set VAULT_RECEIVER_BIN and PHOTO_IMPORT_PROBE_BIN to the built executables.',
+  timeout: 30_000,
+}, async (t) => {
+  const vault = await createLocalVault(t);
+  const session = await vault.start();
+  const fixture = await readFile(new URL('./fixtures/photo-import-probe.png', import.meta.url));
+  const expected = manifest(fixture);
+  const upload = await success(await vault.request('/uploads', json(expected)));
+  const route = `/uploads/${upload.uploadId}`;
+  await success(await vault.request(`${route}/chunks/0`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: fixture,
+  }));
+  const durable = await success(await vault.request(`${route}/commit`, { method: 'POST' }));
+  const objectId = await verifyReceipt(durable, session, expected);
+
+  await vault.stop();
+  const recovered = await vault.exportWithManifest(upload.uploadId, 'recovered-probe.png');
+  const bytes = await readFile(recovered.destination);
+  assert.deepEqual(bytes, fixture);
+  assert.deepEqual(recovered.manifest, { uploadId: upload.uploadId, objectId, sha256: expected.sha256, size: expected.size });
+  const verification = JSON.parse(execFileSync(process.env.PHOTO_IMPORT_PROBE_BIN, ['--verify-fixture'], {
+    input: bytes, encoding: 'utf8', timeout: 8000,
+  }));
+  assert.deepEqual(verification, {
+    command: 'verify-fixture', status: 'VERIFIED', sha256: expected.sha256, bytes: expected.size,
+  });
 });
 
 function bitmap(pixel) {

@@ -418,7 +418,8 @@ public actor VaultStore {
         }
     }
 
-    public func export(uploadID: UUID, to destination: URL) throws {
+    @discardableResult
+    public func export(uploadID: UUID, to destination: URL) throws -> VerifiedExport {
         do {
             guard destination.isFileURL else {
                 throw StorageError.invalidInput
@@ -426,6 +427,10 @@ public actor VaultStore {
             let upload = try requiredUpload(uploadID)
             guard upload.state == .durable else {
                 throw StorageError.manifestConflict
+            }
+            guard Self.isValidDigest(upload.sha256), let recordedObject = try storedObject(sha256: upload.sha256),
+                  recordedObject.objectID == upload.objectID, recordedObject.size == upload.size else {
+                throw StorageError.integrityFailure
             }
             let parent = destination.standardizedFileURL.deletingLastPathComponent()
             var parentMetadata = stat()
@@ -459,6 +464,12 @@ public actor VaultStore {
             } catch let failure as FileSystemFailure where failure.code == EEXIST {
                 throw StorageError.exportFailed
             }
+            return VerifiedExport(
+                uploadId: upload.uploadID,
+                objectId: recordedObject.objectID,
+                sha256: copied.sha256,
+                size: upload.size
+            )
         } catch {
             throw mapStorageError(error)
         }
