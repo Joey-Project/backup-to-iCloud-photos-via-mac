@@ -32,6 +32,32 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: iCloud Photos Backup
         INFOPLIST_KEY_CFBundleName: iCloud Photos Backup
 
+  PhotoImportProbe:
+    type: application
+    platform: macOS
+    sources:
+      - path: PhotoImportProbe/Sources
+      - path: PhotoImportProbeSupport
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.joeyproject.photoimportprobe
+        PRODUCT_NAME: PhotoImportProbe
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Photo Import Probe
+        INFOPLIST_KEY_CFBundleName: PhotoImportProbe
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: Photo Import Probe adds one verified synthetic PNG to the explicitly confirmed test library.
+        CODE_SIGN_ENTITLEMENTS: PhotoImportProbe/PhotoImportProbe.entitlements
+
+  PhotoImportProbeSupportTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/PhotoImportProbeSupportTests
+      - path: PhotoImportProbeSupport
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+
 schemes:
   ICloudPhotosBackupIOS:
     build:
@@ -41,3 +67,14 @@ schemes:
     build:
       targets:
         ICloudPhotosBackupMac: all
+  PhotoImportProbe:
+    build:
+      targets:
+        PhotoImportProbe: all
+  PhotoImportProbeSupportTests:
+    build:
+      targets:
+        PhotoImportProbeSupportTests: [test]
+    test:
+      targets:
+        - PhotoImportProbeSupportTests
