@@ -91,8 +91,11 @@ probe="$probe_bundle/Contents/MacOS/PhotoImportProbe"
 
 For a real import, sign in to the explicitly authorized `photovault-test`
 account. Use its dedicated System Photo Library, empty before the first test,
-with iCloud Photos off. From the test desktop, explicitly authorize the same
-signed app for add-only access. A CLI import requires that grant and uses the
+with iCloud Photos off. From the test account's local or remotely viewed
+macOS graphical session, explicitly authorize the signed app for add-only
+access. The authorizer checks the owner of its window-server session, so a
+separate test desktop can present consent while the physical console is in
+use by another account. A CLI import requires that grant and uses the
 test account's library. Rebuilding with a different signing identity may
 require a new grant. [Apple's signing guide][signing]
 
