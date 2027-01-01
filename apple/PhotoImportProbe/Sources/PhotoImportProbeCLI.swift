@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Darwin
 import Foundation
 
@@ -76,9 +77,9 @@ enum PhotoImportProbeCLI {
     }
 
     private static func authorizePhotos() async -> Int32 {
-        guard isAuthorizedTestAccount(requireForegroundConsole: true) else {
+        guard isAuthorizedTestAccount(), isInTestAccountGraphicalSession() else {
             return emit(
-                ["command": "authorize-photos", "error": "account_or_console_mismatch", "status": "ERROR"],
+                ["command": "authorize-photos", "error": "account_or_graphical_session_mismatch", "status": "ERROR"],
                 exitCode: exitPolicy
             )
         }
@@ -106,7 +107,7 @@ enum PhotoImportProbeCLI {
     }
 
     private static func importFixture(runID: UUID) async -> Int32 {
-        guard isAuthorizedTestAccount(requireForegroundConsole: false) else {
+        guard isAuthorizedTestAccount() else {
             return emit(
                 [
                     "command": "import-fixture",
@@ -248,19 +249,17 @@ enum PhotoImportProbeCLI {
         }
     }
 
-    private static func isAuthorizedTestAccount(requireForegroundConsole: Bool) -> Bool {
+    private static func isAuthorizedTestAccount() -> Bool {
         let realUID = getuid()
-        let effectiveUID = geteuid()
-        guard realUID == effectiveUID,
-              accountName(for: realUID) == accountName,
-              accountName(for: effectiveUID) == accountName else {
+        return realUID == geteuid() && accountName(for: realUID) == accountName
+    }
+
+    private static func isInTestAccountGraphicalSession() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else {
             return false
         }
-
-        guard requireForegroundConsole else { return true }
-        var consoleMetadata = stat()
-        guard stat("/dev/console", &consoleMetadata) == 0 else { return false }
-        return consoleMetadata.st_uid == realUID
+        return session[kCGSessionUserIDKey] as? uid_t == getuid()
+            && session[kCGSessionLoginDoneKey] as? Bool == true
     }
 
     private static func accountName(for uid: uid_t) -> String? {
