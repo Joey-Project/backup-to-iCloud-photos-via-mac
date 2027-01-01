@@ -27,6 +27,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from lan_upload import read_receiver_token, serve_upload_channel, valid_receiver_token
+
 
 PROBE = b"synthetic-lan-probe-v1"
 OFFER_INFO = b"photo-vault-lan-v1 offer"
@@ -70,6 +72,8 @@ class PeerConfig:
     key: bytes
     bridge_path: Path = ROOT / "bridge.html"
     telemetry: bool = False
+    receiver_port: int | None = None
+    receiver_token: str | None = None
 
 
 def encode_b64url(value: bytes) -> str:
@@ -178,7 +182,7 @@ def validate_app_origin(value: str) -> str:
 
 
 def read_key(path: Path) -> bytes:
-    flags = os.O_RDONLY
+    flags = os.O_RDONLY | os.O_NONBLOCK
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     descriptor = os.open(path, flags)
@@ -399,6 +403,7 @@ class PeerState:
         self.challenges: OrderedDict[str, float] = OrderedDict()
         self.peers: dict[str, RTCPeerConnection | None] = {}
         self.peer_timers: dict[str, asyncio.Task[None]] = {}
+        self.upload_tasks: dict[str, asyncio.Task[None]] = {}
         self.peer_tasks: set[asyncio.Task[None]] = set()
         self.http_in_flight = 0
 
@@ -535,9 +540,12 @@ async def close_peer(
         return
     state.peers.pop(session, None)
     timer = state.peer_timers.pop(session, None)
+    upload_task = state.upload_tasks.pop(session, None)
     current_task = asyncio.current_task()
     if cancel_timer and timer is not None and timer is not current_task and not timer.done():
         timer.cancel()
+    if upload_task is not None and upload_task is not current_task and not upload_task.done():
+        upload_task.cancel()
     try:
         await peer.close()
     except Exception:
@@ -595,9 +603,62 @@ async def offer(request: web.Request) -> web.Response:
     def on_datachannel(channel: Any) -> None:
         nonlocal probe_channels
         probe_channels += 1
-        if channel.label != "probe" or probe_channels != 1:
+        upload_mode = state.config.receiver_port is not None
+        expected_label = "vault-upload-v1" if upload_mode else "probe"
+        if probe_channels != 1:
             channel.close()
             return
+        if channel.label != expected_label:
+            channel.close()
+            if upload_mode:
+                task = asyncio.create_task(close_peer(state, session, peer))
+                state.peer_tasks.add(task)
+                task.add_done_callback(state.peer_tasks.discard)
+            return
+
+        if upload_mode:
+            async def close_upload_session() -> None:
+                await close_peer(state, session, peer)
+
+            if (
+                channel.ordered is not True
+                or channel.maxRetransmits is not None
+                or channel.maxPacketLifeTime is not None
+                or channel.protocol != ""
+                or channel.negotiated is not False
+            ):
+                channel.close()
+                task = asyncio.create_task(close_upload_session())
+                state.peer_tasks.add(task)
+                task.add_done_callback(state.peer_tasks.discard)
+                return
+
+            @channel.on("close")
+            async def on_upload_channel_close() -> None:
+                await close_upload_session()
+
+            task = asyncio.create_task(
+                serve_upload_channel(
+                    channel,
+                    state.config.receiver_port,
+                    state.config.receiver_token,
+                    close_upload_session,
+                )
+            )
+            state.upload_tasks[session] = task
+            state.peer_tasks.add(task)
+
+            def forget_upload_task(finished: asyncio.Task[None]) -> None:
+                state.peer_tasks.discard(finished)
+                if state.upload_tasks.get(session) is finished:
+                    state.upload_tasks.pop(session, None)
+
+            task.add_done_callback(forget_upload_task)
+            return
+
+        @channel.on("close")
+        async def on_probe_channel_close() -> None:
+            await close_peer(state, session, peer)
 
         @channel.on("message")
         def on_message(data: Any) -> None:
@@ -617,10 +678,6 @@ async def offer(request: web.Request) -> web.Response:
             probe_echoed = True
             channel.send(PROBE)
             state.telemetry_event("probe_echoed")
-
-        @channel.on("close")
-        async def on_probe_channel_close() -> None:
-            await close_peer(state, session, peer)
 
     @peer.on("connectionstatechange")
     async def on_connection_state_change() -> None:
@@ -663,8 +720,15 @@ async def cleanup_peers(app: web.Application) -> None:
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     peers = [peer for peer in state.peers.values() if peer is not None]
+    upload_tasks = tuple(state.upload_tasks.values())
     state.peers.clear()
     state.peer_timers.clear()
+    state.upload_tasks.clear()
+    for task in upload_tasks:
+        if not task.done():
+            task.cancel()
+    if upload_tasks:
+        await asyncio.gather(*upload_tasks, return_exceptions=True)
     if peers:
         await asyncio.gather(*(peer.close() for peer in peers), return_exceptions=True)
 
@@ -676,6 +740,14 @@ def create_app(config: PeerConfig) -> web.Application:
         raise ValueError("key must be exactly 32 bytes")
     if not 0 <= config.port <= 65535:
         raise ValueError("port must be between 0 and 65535")
+    if (config.receiver_port is None) != (config.receiver_token is None):
+        raise ValueError("receiver upload mode requires both --receiver-port and --receiver-token-file")
+    if config.receiver_port is not None and (
+        type(config.receiver_port) is not int or not 1 <= config.receiver_port <= 65_535
+    ):
+        raise ValueError("receiver upload mode requires an explicit loopback port")
+    if config.receiver_token is not None and not valid_receiver_token(config.receiver_token):
+        raise ValueError("receiver token must be exactly 64 lowercase hex bytes")
     normalized = PeerConfig(
         bind_ip=bind_ip,
         relay_host=validate_relay_host(config.relay_host),
@@ -684,6 +756,8 @@ def create_app(config: PeerConfig) -> web.Application:
         key=config.key,
         bridge_path=config.bridge_path,
         telemetry=config.telemetry,
+        receiver_port=config.receiver_port,
+        receiver_token=config.receiver_token,
     )
     state = PeerState(normalized)
     app = web.Application(middlewares=[request_guard], client_max_size=MAX_HTTP_BODY)
@@ -702,6 +776,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8765, help="listener port (default: 8765; 0 chooses an available port)")
     parser.add_argument("--app-origin", help="exact secure PWA origin, for example https://vault.example.pages.dev")
     parser.add_argument("--key-file", type=Path, help="0600 file containing an unpadded base64url 32-byte secret")
+    parser.add_argument("--receiver-port", type=int, help="explicit loopback Swift receiver port; enables upload data channel")
+    parser.add_argument("--receiver-token-file", type=Path, help="owner-only file containing exactly 64 lowercase hex bytes")
     parser.add_argument("--generate-key", type=Path, help="create a random key file once with mode 0600")
     parser.add_argument("--telemetry", action="store_true", help="emit coarse event names without secrets or SDP")
     parser.add_argument("--quiet", action="store_true", help="suppress startup and telemetry output")
@@ -731,7 +807,8 @@ async def run(config: PeerConfig, *, quiet: bool = False) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.generate_key is not None:
-        if any(value is not None for value in (args.bind, args.relay_host, args.app_origin, args.key_file)) or args.telemetry:
+        if any(value is not None for value in (args.bind, args.relay_host, args.app_origin, args.key_file,
+                                                args.receiver_port, args.receiver_token_file)) or args.telemetry:
             raise SystemExit("--generate-key cannot be combined with listener options")
         try:
             generate_key_file(args.generate_key)
@@ -742,11 +819,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.bind is None or args.relay_host is None or args.app_origin is None or args.key_file is None:
         raise SystemExit("--bind, --relay-host, --app-origin, and --key-file are required to start the listener")
+    if (args.receiver_port is None) != (args.receiver_token_file is None):
+        raise SystemExit("--receiver-port and --receiver-token-file must be supplied together")
     try:
         bind_ip = validate_private_ipv4(args.bind)
         relay_host = validate_relay_host(args.relay_host)
         app_origin = validate_app_origin(args.app_origin)
         key = read_key(args.key_file)
+        receiver_token = (
+            read_receiver_token(args.receiver_token_file) if args.receiver_token_file is not None else None
+        )
     except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
     config = PeerConfig(
@@ -756,6 +838,8 @@ def main(argv: list[str] | None = None) -> int:
         app_origin=app_origin,
         key=key,
         telemetry=args.telemetry and not args.quiet,
+        receiver_port=args.receiver_port,
+        receiver_token=receiver_token,
     )
     try:
         asyncio.run(run(config, quiet=args.quiet))

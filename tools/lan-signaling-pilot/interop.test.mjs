@@ -9,6 +9,8 @@ const pythonPath = process.env.LAN_PILOT_PYTHON ?? "python3";
 const peerPath = fileURLToPath(new URL("./peer.py", import.meta.url));
 const pythonExchange = String.raw`
 import base64, importlib.util, json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
 spec = importlib.util.spec_from_file_location("lan_peer", sys.argv[1])
 peer = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = peer

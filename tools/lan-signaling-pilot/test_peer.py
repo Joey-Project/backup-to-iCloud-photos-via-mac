@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import stat
 import tempfile
 import time
@@ -9,9 +10,11 @@ from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
 
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 
+import lan_upload
 import peer
 
 
@@ -20,9 +23,15 @@ RELAY_HOST = "joeys-mac-mini.local"
 RELAY_PORT = 8765
 RELAY_ORIGIN = f"http://{RELAY_HOST}:{RELAY_PORT}"
 APP_ORIGIN = "https://vault.example.pages.dev"
+RECEIVER_TOKEN = "a" * 64
 
 
-def make_config(*, bridge_path: Path | None = None) -> peer.PeerConfig:
+def make_config(
+    *,
+    bridge_path: Path | None = None,
+    receiver_port: int | None = None,
+    receiver_token: str | None = None,
+) -> peer.PeerConfig:
     return peer.PeerConfig(
         bind_ip="127.0.0.1",
         relay_host=RELAY_HOST,
@@ -30,6 +39,8 @@ def make_config(*, bridge_path: Path | None = None) -> peer.PeerConfig:
         app_origin=APP_ORIGIN,
         key=KEY,
         bridge_path=bridge_path or peer.ROOT / "bridge.html",
+        receiver_port=receiver_port,
+        receiver_token=receiver_token,
     )
 
 
@@ -114,6 +125,56 @@ class PeerUnitTests(unittest.TestCase):
             state.issue_challenge()
         self.assertEqual(len(state.challenges), peer.MAX_CHALLENGES)
 
+    def test_receiver_token_file_and_request_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            token_path = Path(directory) / "receiver.token"
+            token_path.write_bytes(RECEIVER_TOKEN.encode("ascii"))
+            token_path.chmod(0o600)
+            self.assertEqual(lan_upload.read_receiver_token(token_path), RECEIVER_TOKEN)
+            token_path.write_bytes((RECEIVER_TOKEN + "\n").encode("ascii"))
+            with self.assertRaises(ValueError):
+                lan_upload.read_receiver_token(token_path)
+            token_path.write_bytes(RECEIVER_TOKEN.encode("ascii"))
+            token_path.chmod(0o644)
+            with self.assertRaises(ValueError):
+                lan_upload.read_receiver_token(token_path)
+
+            fifo_path = Path(directory) / "receiver.fifo"
+            os.mkfifo(fifo_path)
+            with self.assertRaises(ValueError):
+                lan_upload.read_receiver_token(fifo_path)
+
+        request_id = str(uuid4())
+        header = {"id": request_id, "method": "GET", "path": "/session", "size": 0}
+        self.assertEqual(lan_upload.parse_request_header(json.dumps(header)).path, "/session")
+        invalid_headers = (
+            {**header, "path": "/session?x=1"},
+            {**header, "path": "/uploads/00000000-0000-4000-8000-000000000001/commit", "method": "GET"},
+            {**header, "method": "POST", "path": "/uploads", "size": 0},
+            {**header, "method": "PUT", "path": "/uploads/00000000-0000-4000-8000-000000000001/chunks/00", "size": 1},
+            {**header, "method": "PUT", "path": "/uploads/00000000-0000-4000-8000-000000000001/chunks/128", "size": 1},
+            {**header, "size": True},
+        )
+        for invalid in invalid_headers:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                lan_upload.parse_request_header(json.dumps(invalid))
+
+        manifest = b'{"requestId":"00000000-0000-4000-8000-000000000001","sha256":"' + b"a" * 64 + b'","size":1}'
+        manifest_request = lan_upload.parse_request_header(
+            json.dumps({"id": request_id, "method": "POST", "path": "/uploads", "size": len(manifest)})
+        )
+        lan_upload.validate_request_body(manifest_request, manifest)
+        with self.assertRaises(ValueError):
+            lan_upload.validate_request_body(manifest_request, b"[]")
+
+    def test_upload_mode_requires_a_paired_explicit_receiver_configuration(self) -> None:
+        with self.assertRaises(ValueError):
+            peer.create_app(make_config(receiver_port=8089))
+        with self.assertRaises(ValueError):
+            peer.create_app(make_config(receiver_port=8089, receiver_token="A" * 64))
+        app = peer.create_app(make_config())
+        self.assertIsNone(app[peer.PEER_STATE_KEY].config.receiver_port)
+
 
 class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -143,12 +204,19 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("frame-ancestors 'none'", bridge.headers["Content-Security-Policy"])
         self.assertEqual(bridge.headers["Cache-Control"], "no-store")
 
-    async def make_offer_packet(self, extra_sdp: str = "") -> tuple[RTCPeerConnection, Any, dict[str, str], str]:
-        response = await self.client.get("/challenge", headers=self.headers())
+    async def make_offer_packet(
+        self,
+        extra_sdp: str = "",
+        *,
+        channel_label: str = "probe",
+        client: TestClient | None = None,
+    ) -> tuple[RTCPeerConnection, Any, dict[str, str], str]:
+        relay_client = client or self.client
+        response = await relay_client.get("/challenge", headers=self.headers())
         self.assertEqual(response.status, 200)
         challenge = (await response.json())["challenge"]
         browser = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-        data_channel = browser.createDataChannel("probe")
+        data_channel = browser.createDataChannel(channel_label, ordered=True)
         local_offer = await browser.createOffer()
         await browser.setLocalDescription(local_offer)
         message = {
@@ -268,6 +336,105 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def test_post_requires_exact_origin(self) -> None:
         response = await self.client.post("/offer", json={}, headers=self.headers(origin="https://attacker.example"))
         self.assertEqual(response.status, 403)
+
+    async def test_upload_channel_forwards_serialized_requests_to_loopback_only(self) -> None:
+        calls: list[dict[str, Any]] = []
+
+        async def upstream(request: web.Request) -> web.Response:
+            body = await request.read()
+            calls.append(
+                {
+                    "method": request.method,
+                    "path": request.path,
+                    "host": request.headers.get("Host"),
+                    "origin": request.headers.get("Origin"),
+                    "authorization": request.headers.get("Authorization"),
+                    "content_type": request.headers.get("Content-Type"),
+                    "body": body,
+                }
+            )
+            status = 201 if request.method == "POST" else 202 if request.method == "PUT" else 200
+            return web.json_response(
+                {"path": request.path, "method": request.method, "bytes": len(body)},
+                status=status,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        upstream_app = web.Application()
+        upstream_app.router.add_route("*", "/api/lan-v1/{tail:.*}", upstream)
+        upstream_server = TestServer(upstream_app, host="127.0.0.1")
+        await upstream_server.start_server()
+        relay_client = TestClient(
+            TestServer(
+                peer.create_app(
+                    make_config(receiver_port=upstream_server.port, receiver_token=RECEIVER_TOKEN)
+                )
+            )
+        )
+        await relay_client.start_server()
+        browser: RTCPeerConnection | None = None
+        try:
+            browser, channel, packet, _ = await self.make_offer_packet(
+                channel_label="vault-upload-v1",
+                client=relay_client,
+            )
+            opened = asyncio.get_running_loop().create_future()
+            replies: asyncio.Queue[str] = asyncio.Queue()
+            channel.on("open", lambda: opened.set_result(None) if not opened.done() else None)
+            channel.on("message", lambda value: replies.put_nowait(value) if isinstance(value, str) else None)
+            response = await relay_client.post(
+                "/offer",
+                json=packet,
+                headers=self.headers(origin=RELAY_ORIGIN),
+            )
+            self.assertEqual(response.status, 200, await response.text())
+            answer = json.loads(peer.decrypt_packet(KEY, "answer", await response.json()))
+            await browser.setRemoteDescription(RTCSessionDescription(sdp=answer["sdp"], type="answer"))
+            await asyncio.wait_for(opened, timeout=10)
+
+            async def request(method: str, path: str, body: bytes = b"") -> dict[str, Any]:
+                request_id = str(uuid4())
+                header = json.dumps(
+                    {"id": request_id, "method": method, "path": path, "size": len(body)},
+                    separators=(",", ":"),
+                )
+                channel.send(header)
+                for offset in range(0, len(body), lan_upload.MAX_FRAME_BYTES):
+                    channel.send(body[offset : offset + lan_upload.MAX_FRAME_BYTES])
+                reply = json.loads(await asyncio.wait_for(replies.get(), timeout=10))
+                self.assertEqual(reply["id"], request_id)
+                return reply
+
+            session_reply = await request("GET", "/session")
+            self.assertEqual(session_reply["status"], 200)
+            self.assertEqual(session_reply["body"], {"path": "/api/lan-v1/session", "method": "GET", "bytes": 0})
+
+            manifest = b'{"requestId":"00000000-0000-4000-8000-000000000001","sha256":"' + b"a" * 64 + b'","size":20000}'
+            upload_reply = await request("POST", "/uploads", manifest)
+            self.assertEqual(upload_reply["status"], 201)
+            self.assertEqual(upload_reply["body"]["bytes"], len(manifest))
+
+            chunk = bytes(index % 251 for index in range(20_000))
+            upload_id = "00000000-0000-4000-8000-000000000001"
+            chunk_reply = await request("PUT", f"/uploads/{upload_id}/chunks/0", chunk)
+            self.assertEqual(chunk_reply["status"], 202)
+            self.assertEqual(chunk_reply["body"]["bytes"], len(chunk))
+
+            self.assertEqual(len(calls), 3)
+            for call in calls:
+                self.assertEqual(call["host"], f"127.0.0.1:{upstream_server.port}")
+                self.assertIsNone(call["origin"])
+                self.assertEqual(call["authorization"], f"Bearer {RECEIVER_TOKEN}")
+            self.assertEqual(calls[0]["content_type"], None)
+            self.assertEqual(calls[1]["content_type"], "application/json")
+            self.assertEqual(calls[1]["body"], manifest)
+            self.assertEqual(calls[2]["content_type"], "application/octet-stream")
+            self.assertEqual(calls[2]["body"], chunk)
+        finally:
+            if browser is not None:
+                await browser.close()
+            await relay_client.close()
+            await upstream_server.close()
 
 
 if __name__ == "__main__":

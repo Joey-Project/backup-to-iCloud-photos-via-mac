@@ -10,6 +10,7 @@ import {
   isDigest,
   isUuid,
   requestAccessApiJson,
+  readApiJsonResponse,
   requestApiJson,
   validateFileSize,
   validateSession,
@@ -27,6 +28,7 @@ import {
   PILOT_FIXTURE_SHA256,
   PILOT_FIXTURE_SIZE,
 } from "./access-config.js";
+import { LanApiTransport, PairingStore, SignalingPilot, derivePilotKeys, parsePairing } from "../tools/lan-signaling-pilot/client/client.mjs";
 
 const pairingForm = document.querySelector("#pairing-form");
 const tokenInput = document.querySelector("#mock-token");
@@ -49,9 +51,14 @@ const queueElement = document.querySelector("#upload-queue");
 const queueCount = document.querySelector("#queue-count");
 const emptyQueue = document.querySelector("#empty-queue");
 const offlineStatus = document.querySelector("#offline-status");
+const lanHost = document.querySelector("#lan-host");
+const lanPort = document.querySelector("#lan-port");
+const lanKey = document.querySelector("#lan-key");
+const lanConnect = document.querySelector("#lan-connect");
+const lanRetry = document.querySelector("#lan-retry");
 
 const accessConfiguration = __VAULT_ACCESS_CONFIG__;
-const transportMode = getTransportMode(accessConfiguration, window.location.origin);
+const transportMode = getTransportMode(accessConfiguration, window.location.origin, __VAULT_TRANSPORT_MODE__);
 const tasks = [];
 const filesByTask = new Map();
 let taskStore = null;
@@ -62,6 +69,10 @@ let queueRunning = false;
 let queueRequested = false;
 let requestedReselectTaskId = null;
 let nextTaskNumber = 1;
+let lanPilot = null;
+let lanSessionCheck = null;
+let lanSessionGeneration = 0;
+const lanApi = new LanApiTransport();
 
 const STATES = new Set([
   "selected",
@@ -124,6 +135,7 @@ function persistableTask(task) {
     uploadId: task.uploadId,
     sha256: task.sha256,
     size: task.size,
+    receiverScope: task.receiverScope ?? null,
     chunkSize: task.chunkSize,
     received: [...task.received],
     state: task.state,
@@ -138,12 +150,14 @@ function isStoredTask(value) {
     (value.uploadId === null || isUuid(value.uploadId)) &&
     isDigest(value.sha256) && Number.isSafeInteger(value.size) &&
     value.size > 0 && value.size <= MAX_FILE_SIZE && value.chunkSize === CHUNK_SIZE &&
+    (value.receiverScope == null || (typeof value.receiverScope === "string" && value.receiverScope.length <= 256)) &&
     Array.isArray(value.received) && STATES.has(value.state) &&
     Number.isSafeInteger(value.createdAt) && Number.isSafeInteger(value.updatedAt);
 }
 
 async function initialize() {
   configureTransportUi();
+  if (transportMode === "lan") initializeLanPilot();
   if (transportMode === "unavailable") {
     renderQueue();
     initializeOfflineShell();
@@ -153,6 +167,7 @@ async function initialize() {
   try {
     const databaseName = transportMode === "access"
       ? accessQueueDatabaseName(accessConfiguration.apiOrigin)
+      : transportMode === "lan" ? "home-photo-vault-upload-queue-lan"
       : "home-photo-vault-upload-queue";
     taskStore = await TaskStore.open(databaseName);
     const savedTasks = await taskStore.list();
@@ -185,15 +200,107 @@ async function initialize() {
   pilotFixtureButton.disabled = transportMode !== "access" || !taskStore;
   initializeOfflineShell();
   configureDirectoryPicker();
+  if (isConnected()) void drainQueue();
+}
+
+function initializeLanPilot() {
+  const store = new PairingStore(globalThis.indexedDB, "home-photo-vault-lan-upload-pairing");
+  lanPilot = new SignalingPilot({
+    window, document, navigator, store, probe: false, onChannel: channel => {
+      lanApi.attach(channel);
+      void checkLanSession();
+    },
+    onState: state => {
+      if (lanPilot?.pairing) {
+        const relay = new URL(lanPilot.pairing.origin);
+        lanHost.value = relay.hostname;
+        lanPort.value = relay.port;
+        pinInput.value = lanPilot.pairing.pin ?? "";
+      }
+      const messages = {
+        unpaired: "Enter the Mac pairing details and signing-key pin.",
+        paired: "Pairing saved. Opening the Mac relay…",
+        signaling: "Opening the Mac relay and exchanging encrypted signaling…",
+        connecting: "Encrypted answer accepted. Establishing the direct upload channel…",
+        connected: "Direct encrypted LAN upload channel connected.",
+        recovering: "LAN channel is recovering. Waiting to reconnect…",
+        "needs-click": "Automatic connection did not complete. Tap Connect to Mac once.",
+        "storage-error": "Browser storage is unavailable. Pairing was not saved."
+      };
+      if (state !== "connected") {
+        lanSessionGeneration += 1;
+        sessionContext = null;
+        setConnectionStatus(state === "needs-click" ? "error" : "connecting", messages[state] ?? "LAN connection unavailable.");
+      } else if (lanApi.channel?.readyState === "open") {
+        void checkLanSession();
+      }
+      lanRetry.hidden = state !== "needs-click";
+      lanRetry.disabled = state !== "needs-click";
+    },
+  });
+  void lanPilot.initialize();
+}
+
+async function checkLanSession() {
+  const channel = lanApi.channel;
+  const pairing = lanPilot?.pairing;
+  const generation = lanSessionGeneration;
+  if (!channel || !pairing?.pin) return;
+  if (lanSessionCheck?.channel === channel && lanSessionCheck.pairing === pairing && lanSessionCheck.generation === generation) return lanSessionCheck.promise;
+  const promise = validateLanSession(channel, pairing, generation);
+  lanSessionCheck = { channel, pairing, generation, promise };
+  try {
+    await promise;
+  } finally {
+    if (lanSessionCheck?.promise === promise) lanSessionCheck = null;
+  }
+}
+
+async function validateLanSession(channel, pairing, generation) {
+  try {
+    const session = validateSession(await apiJson("/api/local-v1/session"), ownerId =>
+      typeof ownerId === "string" && /^lan-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(ownerId));
+    if (channel !== lanApi.channel || channel?.readyState !== "open" || pairing !== lanPilot.pairing || generation !== lanSessionGeneration) return;
+    const fingerprint = await fingerprintPublicKey(session.rawPublicKey);
+    const expectedPin = pairing.pin;
+    if (channel !== lanApi.channel || channel?.readyState !== "open" || pairing !== lanPilot.pairing || generation !== lanSessionGeneration) return;
+    if (!/^[a-f0-9]{64}$/.test(expectedPin) || fingerprint !== expectedPin) {
+      sessionContext = null;
+      setConnectionStatus("error", fingerprint === expectedPin
+        ? "Enter the signing-key pin before connecting."
+        : `Key pin mismatch. The receiver reports SHA-256 fingerprint ${fingerprint}. Check it with the Mac operator.`, fingerprint);
+      return;
+    }
+    const signingKey = await crypto.subtle.importKey("raw", session.rawPublicKey, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    if (channel !== lanApi.channel || channel?.readyState !== "open" || pairing !== lanPilot.pairing || generation !== lanSessionGeneration) return;
+    sessionContext = { ownerId: session.ownerId, signingKey, scope: `${pairing.origin}|${expectedPin}` };
+    setConnectionStatus("connected", "Connected over the direct LAN channel. The receiver signing key matches the operator pin.", fingerprint);
+    renderQueue();
+    await drainQueue();
+  } catch (error) {
+    if (channel !== lanApi.channel || pairing !== lanPilot?.pairing || generation !== lanSessionGeneration) return;
+    sessionContext = null;
+    setConnectionStatus("error", friendlyError(error));
+    renderQueue();
+  }
 }
 
 function configureTransportUi() {
   const accessMode = transportMode === "access";
   const localMode = transportMode === "local";
+  const lanMode = transportMode === "lan";
   tokenLabel.hidden = accessMode || !localMode;
   tokenInput.hidden = accessMode || !localMode;
   tokenInput.disabled = !localMode;
   tokenInput.required = localMode;
+  for (const element of [lanHost, lanPort, lanKey, document.querySelector("#lan-host-label"), document.querySelector("#lan-port-label"), document.querySelector("#lan-key-label")]) {
+    element.hidden = !lanMode;
+    element.disabled = !lanMode;
+  }
+  lanConnect.hidden = !lanMode;
+  lanConnect.disabled = !lanMode;
+  connectButton.hidden = lanMode;
+  lanRetry.hidden = true;
   accessLoginLink.hidden = !accessMode;
   if (accessMode) {
     accessLoginLink.href = accessLoginUrl(accessConfiguration.apiOrigin);
@@ -214,6 +321,17 @@ function configureTransportUi() {
     selectionHelp.textContent = "Files are read in bounded slices. After a reload, select the same files again to resume; the app checks each full digest and size before sending missing chunks.";
     pilotFixtureButton.hidden = true;
     pilotFixtureButton.disabled = true;
+  } else if (lanMode) {
+    tokenLabel.hidden = true;
+    tokenInput.hidden = true;
+    tokenInput.required = false;
+    localSelectionActions.hidden = false;
+    directoryHelp.hidden = false;
+    pairingHelp.textContent = "Enter the Mac .local hostname, receiver port, pairing key, and pinned signing-key fingerprint. The pairing secret and pin stay in this browser.";
+    selectionTitle.textContent = "Choose files or scan a folder";
+    selectionHelp.textContent = "Selected originals move over the direct encrypted LAN data channel. If this page reloads, reselect the same file to resume.";
+    pilotFixtureButton.hidden = true;
+    pilotFixtureButton.disabled = true;
   } else {
     pairingHelp.textContent = "This app is available at the configured Access web origin or on canonical http://127.0.0.1 for local use.";
     localSelectionActions.hidden = true;
@@ -228,7 +346,7 @@ function configureTransportUi() {
 }
 
 function configureDirectoryPicker() {
-  if (transportMode !== "local") {
+  if (transportMode !== "local" && transportMode !== "lan") {
     scanDirectoryButton.disabled = true;
     return;
   }
@@ -300,6 +418,28 @@ function friendlyError(error) {
 
 pairingForm.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (transportMode === "lan") {
+    const secretText = lanKey.value;
+    lanKey.value = "";
+    lanConnect.disabled = true;
+    let pairingSecret = null;
+    try {
+      if (!globalThis.isSecureContext || !globalThis.crypto?.subtle) throw new Error("Secure browser context required");
+      const parsed = parsePairing(lanHost.value, lanPort.value, secretText);
+      pairingSecret = parsed.secret;
+      const pin = pinInput.value.trim().toLowerCase();
+      if (!/^[a-f0-9]{64}$/.test(pin)) throw new Error("Enter a valid signing-key pin");
+      const keys = await derivePilotKeys(parsed.secret);
+      await lanPilot.savePairing({ origin: parsed.origin, pin, ...keys });
+      setConnectionStatus("connecting", "Pairing saved. Connecting to the Mac relay…");
+    } catch {
+      setConnectionStatus("error", "Check the .local hostname, port above 80, 32-byte pairing key, and 64-character signing-key pin.");
+    } finally {
+      pairingSecret?.fill(0);
+      lanConnect.disabled = false;
+    }
+    return;
+  }
   const accessMode = transportMode === "access";
   const token = accessMode ? null : tokenInput.value.trim();
   const pin = pinInput.value.trim().toLowerCase();
@@ -354,6 +494,10 @@ pairingForm.addEventListener("submit", async (event) => {
   } finally {
     connectButton.disabled = false;
   }
+});
+
+lanRetry.addEventListener("click", () => {
+  if (transportMode === "lan") void lanPilot?.startFromClick();
 });
 
 pilotFixtureButton.addEventListener("click", () => {
@@ -448,8 +592,13 @@ queueElement.addEventListener("click", async (event) => {
 });
 
 async function handleSelectedFiles(files, requestedTaskId) {
-  if (transportMode !== "local") {
+  if (transportMode !== "local" && transportMode !== "lan") {
     selectionStatus.textContent = "File selection is unavailable in this transport mode.";
+    return;
+  }
+  const receiverScope = lanExpectedScope();
+  if (transportMode === "lan" && !receiverScope) {
+    selectionStatus.textContent = "Pair the Mac before selecting files.";
     return;
   }
   if (!taskStore) return;
@@ -501,13 +650,14 @@ async function handleSelectedFiles(files, requestedTaskId) {
     } else {
       task = tasks.find((candidate) =>
         candidate.sha256 === digest && candidate.size === file.size &&
+        (transportMode !== "lan" || candidate.receiverScope === receiverScope) &&
         !assignedTasks.has(candidate.taskId) && !candidate.recheckRequired &&
         !["verified", "failed-integrity"].includes(candidate.state) &&
         !filesByTask.has(candidate.taskId));
     }
 
     if (!task) {
-      task = createTask(digest, file.size);
+      task = createTask(digest, file.size, receiverScope);
       tasks.push(task);
       await taskStore.save(task);
       accepted += 1;
@@ -531,7 +681,7 @@ async function handleSelectedFiles(files, requestedTaskId) {
   if (isConnected()) await drainQueue();
 }
 
-function createTask(sha256, size) {
+function createTask(sha256, size, receiverScope = null) {
   const now = Date.now();
   const requestId = crypto.randomUUID();
   return {
@@ -540,6 +690,7 @@ function createTask(sha256, size) {
     uploadId: null,
     sha256,
     size,
+    receiverScope,
     chunkSize: CHUNK_SIZE,
     received: [],
     state: "selected",
@@ -549,6 +700,11 @@ function createTask(sha256, size) {
     displayName: `Selected item ${nextTaskNumber++}`,
     recheckRequired: false,
   };
+}
+
+function lanExpectedScope() {
+  const pairing = lanPilot?.pairing;
+  return pairing && /^[a-f0-9]{64}$/.test(pairing.pin) ? `${pairing.origin}|${pairing.pin}` : null;
 }
 
 async function saveTaskState(task, state) {
@@ -579,6 +735,7 @@ async function drainQueue() {
       queueRequested = false;
       for (const task of tasks) {
         if (!isConnected()) break;
+        if (transportMode === "lan" && task.receiverScope !== sessionContext.scope) continue;
         if (task.state === "failed-integrity" || (task.state === "verified" && !task.recheckRequired)) continue;
         if (!task.recheckRequired && !task.uploadId && !filesByTask.has(task.taskId)) {
           await processTask(task, null);
@@ -769,6 +926,10 @@ async function apiJson(path, token = authToken, options = {}) {
       options,
     );
   }
+  if (transportMode === "lan") {
+    const relativePath = path.replace(/^\/api\/local-v1/, "").replace(/[0-9a-f-]{36}/gi, value => value.toLowerCase());
+    return readApiJsonResponse(await lanApi.request(options.method ?? "GET", relativePath, options.body ?? null));
+  }
   return requestApiJson(path, token, options);
 }
 
@@ -779,7 +940,7 @@ function assertTaskAllowedForTransport(task, file = null) {
 }
 
 function isConnected() {
-  return Boolean(sessionContext) && (transportMode === "access" || Boolean(authToken));
+  return Boolean(sessionContext) && (transportMode === "access" || transportMode === "lan" || Boolean(authToken));
 }
 
 function renderQueue() {

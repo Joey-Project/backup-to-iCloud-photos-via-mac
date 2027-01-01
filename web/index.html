@@ -33,6 +33,12 @@
         </div>
         <p id="pairing-help" class="section-copy">Enter the temporary local token and the operator-provided SHA-256 fingerprint for the Mac signing key. Neither value is saved.</p>
         <form id="pairing-form" autocomplete="off">
+          <label id="lan-host-label" for="lan-host" hidden>Mac relay hostname</label>
+          <input id="lan-host" name="lan-host" type="text" inputmode="url" placeholder="mac-name.local" spellcheck="false" autocapitalize="none" hidden disabled>
+          <label id="lan-port-label" for="lan-port" hidden>Mac relay port</label>
+          <input id="lan-port" name="lan-port" type="number" min="81" max="65535" inputmode="numeric" placeholder="8443" hidden disabled>
+          <label id="lan-key-label" for="lan-key" hidden>32-byte pairing key (base64url, without padding)</label>
+          <input id="lan-key" name="lan-key" type="password" autocomplete="new-password" autocapitalize="none" spellcheck="false" hidden disabled>
           <label id="local-token-label" for="mock-token">Local access token</label>
           <input id="mock-token" name="mock-token" type="password" autocomplete="off" spellcheck="false" required>
 
@@ -41,7 +47,9 @@
           <p id="key-pin-help" class="field-help">64 hexadecimal characters. Check the value with the Mac operator.</p>
 
           <button id="connect" class="button button-primary" type="submit">Connect and verify key</button>
+          <button id="lan-connect" class="button button-primary" type="submit" hidden disabled>Pair and connect</button>
         </form>
+        <button id="lan-retry" class="button button-secondary" type="button" hidden disabled>Connect to Mac</button>
         <p><a id="access-login" class="access-login-link" hidden>Sign in to receiver</a></p>
         <p id="connection-status" class="status-line" role="status" aria-live="polite" data-connection-state="disconnected">Not connected. Uploads stay paused until the local token and key pin are verified.</p>
       </section>
@@ -83,7 +91,7 @@
 
       <footer class="footer-note">
         <p id="offline-status" role="status" aria-live="polite">Checking offline support…</p>
-        <p>Use this app with the local Mac receiver. Clearing browser site data clears this queue but never removes Mac objects.</p>
+        <p>Use this app with the configured receiver. Clearing browser site data clears this queue but never removes Mac objects.</p>
       </footer>
     </main>
   </body>

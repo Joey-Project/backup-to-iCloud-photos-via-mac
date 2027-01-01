@@ -82,6 +82,7 @@ export default defineConfig(({ mode }) => {
     publicDir: "public",
     define: {
       __VAULT_ACCESS_CONFIG__: JSON.stringify(accessConfiguration),
+      __VAULT_TRANSPORT_MODE__: JSON.stringify(environment.VITE_VAULT_TRANSPORT || ""),
     },
     plugins: [precacheBuiltApplication()],
     build: {

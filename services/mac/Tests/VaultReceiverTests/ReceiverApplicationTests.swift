@@ -8,6 +8,42 @@ import XCTest
 @testable import VaultReceiver
 
 final class ReceiverApplicationTests: XCTestCase {
+    func testLANReceiverIsIsolatedAndRejectsAllOriginsAndProxyHeaders() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vault-lan-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ownerID = "lan-\(UUID().uuidString.lowercased())"
+        let token = String(repeating: "a", count: 64)
+        let store = try VaultStore(root: root.appendingPathComponent("vault"), ownerID: ownerID)
+        let app = try await ReceiverApplication.makeLAN(store: store, token: token, port: 8081)
+        defer { Task { try? await app.asyncShutdown() } }
+
+        try await app.test(.GET, "/api/lan-v1/session", headers: lanHeaders(port: 8081, token: token)) { response in
+            XCTAssertEqual(response.status, .ok)
+            XCTAssertEqual(response.headers.first(name: "cache-control"), "no-store")
+            XCTAssertEqual(try response.content.decode(SessionResponse.self).ownerId, ownerID)
+        }
+        try await app.test(.GET, "/api/lan-v1/session", headers: lanHeaders(port: 8081)) { response in
+            XCTAssertEqual(response.status, .unauthorized)
+        }
+        var withOrigin = lanHeaders(port: 8081, token: token)
+        withOrigin.add(name: "Origin", value: "http://127.0.0.1:8081")
+        try await app.test(.GET, "/api/lan-v1/session", headers: withOrigin) { response in
+            XCTAssertEqual(response.status, .forbidden)
+        }
+        var forwarded = lanHeaders(port: 8081, token: token)
+        forwarded.add(name: "X-Forwarded-For", value: "127.0.0.1")
+        try await app.test(.GET, "/api/lan-v1/session", headers: forwarded) { response in
+            XCTAssertEqual(response.status, .forbidden)
+        }
+        try await app.test(.GET, "/api/local-v1/session", headers: lanHeaders(port: 8081, token: token)) { response in
+            XCTAssertEqual(response.status, .notFound)
+        }
+        try await app.test(.GET, "/health", headers: lanHeaders(port: 8081, token: token)) { response in
+            XCTAssertEqual(response.status, .notFound)
+        }
+    }
+
     func testSessionIsNoStoreAndStaticWebCanBeCached() async throws {
         try await withReceiver { app, token in
             try await app.test(
@@ -151,6 +187,13 @@ private func headers(token: String? = nil) -> HTTPHeaders {
     if let token {
         headers.add(name: "Authorization", value: "Bearer \(token)")
     }
+    return headers
+}
+
+private func lanHeaders(port: Int, token: String? = nil) -> HTTPHeaders {
+    var headers = HTTPHeaders()
+    headers.add(name: "Host", value: "127.0.0.1:\(port)")
+    if let token { headers.add(name: "Authorization", value: "Bearer \(token)") }
     return headers
 }
 

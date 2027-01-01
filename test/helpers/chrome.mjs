@@ -5,12 +5,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-export async function launchChrome(t) {
+export async function launchChrome(t, extraSwitches = []) {
   const profile = await mkdtemp(join(tmpdir(), 'photo-vault-chrome-'));
   const browser = spawn(process.env.CHROME_BINARY, [
     '--headless', '--enable-automation', '--mute-audio', '--disable-background-networking',
     '--disable-extensions', '--no-first-run', '--no-default-browser-check', '--no-proxy-server',
-    '--remote-debugging-pipe', `--user-data-dir=${profile}`, 'about:blank',
+    '--remote-debugging-pipe', `--user-data-dir=${profile}`, ...extraSwitches, 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
   const output = browser.stdio[4];
   const input = browser.stdio[3];
@@ -77,9 +77,9 @@ export async function launchChrome(t) {
       assert.equal(errorText, undefined);
     },
 
-    async evaluate(expression) {
+    async evaluate(expression, { userGesture = false } = {}) {
       const { result, exceptionDetails } = await command('Runtime.evaluate', {
-        expression, awaitPromise: true, returnByValue: true,
+        expression, awaitPromise: true, returnByValue: true, userGesture,
       }, sessionId);
       assert.equal(exceptionDetails, undefined, exceptionDetails?.text);
       return result.value;

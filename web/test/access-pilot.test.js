@@ -48,6 +48,7 @@ test("Access is enabled only at its configured frontend origin and local mode on
   assert.equal(getTransportMode(null, "http://127.0.0.1:5173"), "local");
   assert.equal(getTransportMode(null, "http://localhost:5173"), "unavailable");
   assert.equal(getTransportMode(null, "https://127.0.0.1"), "unavailable");
+  assert.equal(getTransportMode(configuration, "https://preview.example.test", "lan"), "lan");
 });
 
 test("Access routes, login URL, and queue namespace are origin-scoped", () => {

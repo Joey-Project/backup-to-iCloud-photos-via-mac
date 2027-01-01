@@ -4,6 +4,7 @@ import VaultStorage
 
 public enum ReceiverApplication {
     public static let apiPrefix = "/api/local-v1"
+    public static let lanAPIPrefix = "/api/lan-v1"
     public static let chunkLimit = 4 * 1024 * 1024
     public static let maximumUploadSize = 512 * 1024 * 1024
     private static let accessFixtureSize = 475
@@ -39,6 +40,16 @@ public enum ReceiverApplication {
             at: .end
         )
         registerUploadRoutes(app.grouped("api", "local-v1"), store: store, fixtureOnly: false)
+        return app
+    }
+
+    public static func makeLAN(store: VaultStore, token: String, port: Int) async throws -> Application {
+        guard isValidToken(token), (1...65_535).contains(port) else {
+            throw ReceiverConfigurationError.invalidConfiguration
+        }
+        let app = try await makeServer(port: port)
+        app.middleware.use(LANReceiverMiddleware(port: port, token: token), at: .end)
+        registerUploadRoutes(app.grouped("api", "lan-v1"), store: store, fixtureOnly: false)
         return app
     }
 
@@ -368,6 +379,86 @@ private struct ReceiverMiddleware: AsyncMiddleware {
         }
         return difference == 0
     }
+}
+
+private struct LANReceiverMiddleware: AsyncMiddleware {
+    let port: Int
+    let token: String
+    private let gate = RequestGate(limit: 8)
+
+    func respond(to request: Request, chainingTo next: any AsyncResponder) async throws -> Response {
+        guard await gate.acquire() else {
+            return lanErrorResponse(code: "service_busy", status: 503)
+        }
+        let response: Response
+        if let rejected = rejection(for: request) {
+            response = rejected
+        } else {
+            do {
+                response = try await next.respond(to: request)
+            } catch {
+                response = errorResponse(for: error)
+            }
+        }
+        await gate.release()
+        response.headers.replaceOrAdd(name: "Cache-Control", value: "no-store")
+        return response
+    }
+
+    private func rejection(for request: Request) -> Response? {
+        let hosts = request.headers[canonicalForm: "host"]
+        guard hosts.count == 1, hosts[0] == "127.0.0.1:\(port)" else {
+            return lanErrorResponse(code: "invalid_origin", status: 403)
+        }
+        guard request.headers[canonicalForm: "origin"].isEmpty else {
+            return lanErrorResponse(code: "invalid_origin", status: 403)
+        }
+        for header in request.headers {
+            let name = header.name.lowercased()
+            if name == "forwarded" || name == "via" || name == "x-real-ip"
+                || name == "x-client-ip" || name == "true-client-ip" || name == "remote-user"
+                || name.hasPrefix("cf-") || name.hasPrefix("x-forwarded-")
+                || name.hasPrefix("x-auth-request-") || name.hasPrefix("x-original-")
+                || name.hasPrefix("x-remote-") {
+                return lanErrorResponse(code: "invalid_origin", status: 403)
+            }
+        }
+        let path = request.url.path
+        let components = path.split(separator: "/").map(String.init)
+        guard path == "/" + components.joined(separator: "/"), request.url.query == nil,
+              components.starts(with: ["api", "lan-v1"]) else {
+            return lanErrorResponse(code: "not_found", status: 404)
+        }
+        let suffix = Array(components.dropFirst(2))
+        let allowed = (request.method == .GET && suffix == ["session"])
+            || (request.method == .POST && suffix == ["uploads"])
+            || (request.method == .GET && suffix.count == 2 && suffix[0] == "uploads")
+            || (request.method == .POST && suffix.count == 3 && suffix[0] == "uploads" && suffix[2] == "commit")
+            || (request.method == .PUT && suffix.count == 4 && suffix[0] == "uploads" && suffix[2] == "chunks")
+        guard allowed else { return lanErrorResponse(code: "not_found", status: 404) }
+        guard hasValidBearer(request) else { return lanErrorResponse(code: "unauthorized", status: 401) }
+        return nil
+    }
+
+    private func hasValidBearer(_ request: Request) -> Bool {
+        let values = request.headers[canonicalForm: "authorization"]
+        guard values.count == 1, values[0].hasPrefix("Bearer ") else { return false }
+        let presented = Array(values[0].dropFirst("Bearer ".count).utf8)
+        let expected = Array(token.utf8)
+        var difference = presented.count ^ expected.count
+        for index in 0..<max(presented.count, expected.count) {
+            let a = index < presented.count ? presented[index] : 0
+            let b = index < expected.count ? expected[index] : 0
+            difference |= Int(a ^ b)
+        }
+        return difference == 0
+    }
+}
+
+private func lanErrorResponse(code: String, status: Int) -> Response {
+    let response = errorResponse(code: code, status: status)
+    response.headers.replaceOrAdd(name: "Cache-Control", value: "no-store")
+    return response
 }
 
 private struct AccessPilotMiddleware: AsyncMiddleware {
