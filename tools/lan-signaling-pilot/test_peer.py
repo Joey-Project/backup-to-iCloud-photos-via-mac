@@ -29,7 +29,7 @@ RECEIVER_TOKEN = "a" * 64
 def make_config(
     *,
     bridge_path: Path | None = None,
-    receiver_port: int | None = None,
+    receiver_socket: Path | None = None,
     receiver_token: str | None = None,
 ) -> peer.PeerConfig:
     return peer.PeerConfig(
@@ -39,9 +39,18 @@ def make_config(
         app_origin=APP_ORIGIN,
         key=KEY,
         bridge_path=bridge_path or peer.ROOT / "bridge.html",
-        receiver_port=receiver_port,
+        receiver_socket=receiver_socket,
         receiver_token=receiver_token,
     )
+
+
+async def start_unix_site(app: web.Application, socket_path: Path) -> web.AppRunner:
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.UnixSite(runner, str(socket_path))
+    await site.start()
+    os.chmod(socket_path, 0o600)
+    return runner
 
 
 class PeerUnitTests(unittest.TestCase):
@@ -167,13 +176,36 @@ class PeerUnitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             lan_upload.validate_request_body(manifest_request, b"[]")
 
-    def test_upload_mode_requires_a_paired_explicit_receiver_configuration(self) -> None:
+    def test_upload_mode_requires_paired_socket_and_token_and_rejects_unsafe_paths(self) -> None:
         with self.assertRaises(ValueError):
-            peer.create_app(make_config(receiver_port=8089))
-        with self.assertRaises(ValueError):
-            peer.create_app(make_config(receiver_port=8089, receiver_token="A" * 64))
-        app = peer.create_app(make_config())
-        self.assertIsNone(app[peer.PEER_STATE_KEY].config.receiver_port)
+            peer.create_app(make_config(receiver_socket=Path("/private/tmp/missing/receiver.sock")))
+        with tempfile.TemporaryDirectory(prefix="lan-socket-test-", dir="/private/tmp") as directory:
+            parent = Path(directory).resolve()
+            socket_path = parent / "receiver.sock"
+            self.assertEqual(lan_upload.validate_receiver_socket(socket_path, require_socket=False), socket_path)
+            with self.assertRaises(FileNotFoundError):
+                lan_upload.validate_receiver_socket(socket_path, require_socket=True)
+
+            regular_path = parent / "regular"
+            regular_path.write_bytes(b"not a socket")
+            with self.assertRaises(ValueError):
+                lan_upload.validate_receiver_socket(regular_path, require_socket=False)
+
+            symlink_path = parent / "symlink"
+            symlink_path.symlink_to(regular_path)
+            with self.assertRaises(ValueError):
+                lan_upload.validate_receiver_socket(symlink_path, require_socket=False)
+
+            unsafe_parent = parent / "public"
+            unsafe_parent.mkdir(mode=0o755)
+            unsafe_path = unsafe_parent / "receiver.sock"
+            with self.assertRaises(ValueError):
+                lan_upload.validate_receiver_socket(unsafe_path, require_socket=False)
+
+            with self.assertRaises(ValueError):
+                peer.create_app(make_config(receiver_socket=socket_path))
+            app = peer.create_app(make_config(receiver_socket=socket_path, receiver_token=RECEIVER_TOKEN))
+            self.assertEqual(app[peer.PEER_STATE_KEY].config.receiver_socket, socket_path)
 
 
 class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
@@ -362,12 +394,13 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
 
         upstream_app = web.Application()
         upstream_app.router.add_route("*", "/api/lan-v1/{tail:.*}", upstream)
-        upstream_server = TestServer(upstream_app, host="127.0.0.1")
-        await upstream_server.start_server()
+        socket_directory = tempfile.TemporaryDirectory(prefix="lan-upload-receiver-", dir="/private/tmp")
+        socket_path = Path(socket_directory.name).resolve() / "receiver.sock"
+        upstream_runner = await start_unix_site(upstream_app, socket_path)
         relay_client = TestClient(
             TestServer(
                 peer.create_app(
-                    make_config(receiver_port=upstream_server.port, receiver_token=RECEIVER_TOKEN)
+                    make_config(receiver_socket=socket_path, receiver_token=RECEIVER_TOKEN)
                 )
             )
         )
@@ -428,7 +461,7 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(len(calls), 3)
             for call in calls:
-                self.assertEqual(call["host"], f"127.0.0.1:{upstream_server.port}")
+                self.assertEqual(call["host"], "localhost")
                 self.assertIsNone(call["origin"])
                 self.assertEqual(call["authorization"], f"Bearer {RECEIVER_TOKEN}")
             self.assertEqual(calls[0]["content_type"], None)
@@ -441,7 +474,9 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
             if browser is not None:
                 await browser.close()
             await relay_client.close()
-            await upstream_server.close()
+            await upstream_runner.cleanup()
+            socket_path.unlink(missing_ok=True)
+            socket_directory.cleanup()
 
     async def test_upload_peer_without_an_open_channel_expires_at_open_deadline(self) -> None:
         upstream_app = web.Application()
@@ -450,10 +485,11 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"ownerId": "fixture"}, headers={"Cache-Control": "no-store"})
 
         upstream_app.router.add_get("/api/lan-v1/session", session)
-        upstream_server = TestServer(upstream_app, host="127.0.0.1")
-        await upstream_server.start_server()
+        socket_directory = tempfile.TemporaryDirectory(prefix="lan-upload-deadline-", dir="/private/tmp")
+        socket_path = Path(socket_directory.name).resolve() / "receiver.sock"
+        upstream_runner = await start_unix_site(upstream_app, socket_path)
         upload_app = peer.create_app(
-            make_config(receiver_port=upstream_server.port, receiver_token=RECEIVER_TOKEN)
+            make_config(receiver_socket=socket_path, receiver_token=RECEIVER_TOKEN)
         )
         relay_client = TestClient(TestServer(upload_app))
         await relay_client.start_server()
@@ -481,7 +517,63 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
             if browser is not None:
                 await browser.close()
             await relay_client.close()
-            await upstream_server.close()
+            await upstream_runner.cleanup()
+            socket_path.unlink(missing_ok=True)
+            socket_directory.cleanup()
+
+    async def test_missing_and_replaced_receiver_socket_fail_closed_without_tcp(self) -> None:
+        socket_directory = tempfile.TemporaryDirectory(prefix="lan-upload-socket-", dir="/private/tmp")
+        socket_path = Path(socket_directory.name).resolve() / "receiver.sock"
+        tcp_connections = 0
+
+        async def tcp_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal tcp_connections
+            tcp_connections += 1
+            writer.close()
+            await writer.wait_closed()
+
+        tcp_server = await asyncio.start_server(tcp_client, host="127.0.0.1", port=0)
+        upstream_runner: web.AppRunner | None = None
+        try:
+            peer.create_app(make_config(receiver_socket=socket_path, receiver_token=RECEIVER_TOKEN))
+            request = lan_upload.parse_request_header(
+                json.dumps({"id": str(uuid4()), "method": "GET", "path": "/session", "size": 0})
+            )
+            missing_reply = json.loads(
+                await lan_upload.forward_request(socket_path, RECEIVER_TOKEN, request, b"")
+            )
+            self.assertEqual(missing_reply["status"], 503)
+
+            upstream_app = web.Application()
+
+            async def session(_: web.Request) -> web.Response:
+                return web.json_response({"ownerId": "fixture"}, headers={"Cache-Control": "no-store"})
+
+            upstream_app.router.add_get("/api/lan-v1/session", session)
+            upstream_runner = await start_unix_site(upstream_app, socket_path)
+            returned_reply = json.loads(
+                await lan_upload.forward_request(socket_path, RECEIVER_TOKEN, request, b"")
+            )
+            self.assertEqual(returned_reply["status"], 200)
+            self.assertEqual(returned_reply["body"], {"ownerId": "fixture"})
+
+            await upstream_runner.cleanup()
+            upstream_runner = None
+            socket_path.unlink(missing_ok=True)
+            socket_path.write_bytes(b"replaced socket")
+            replaced_reply = json.loads(
+                await lan_upload.forward_request(socket_path, RECEIVER_TOKEN, request, b"")
+            )
+            self.assertEqual(replaced_reply["status"], 503)
+            await asyncio.sleep(0)
+            self.assertEqual(tcp_connections, 0)
+        finally:
+            if upstream_runner is not None:
+                await upstream_runner.cleanup()
+            tcp_server.close()
+            await tcp_server.wait_closed()
+            socket_path.unlink(missing_ok=True)
+            socket_directory.cleanup()
 
 
 if __name__ == "__main__":

@@ -3,9 +3,8 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
 import { createServer as createHTTPS } from 'node:https';
-import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +25,7 @@ async function listen(server) {
 async function start(t, executable, args, pattern) {
   const child = spawn(executable, args, {
     env: { PATH: process.env.PATH, PYTHONDONTWRITEBYTECODE: '1' },
-    stdio: ['ignore', 'pipe', 'ignore'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   async function stop() {
     if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -41,10 +40,12 @@ async function start(t, executable, args, pattern) {
   }
   t.after(stop);
   let output = '';
+  let errors = '';
   child.stdout.setEncoding('utf8').on('data', (text) => { output = (output + text).slice(-4096); });
+  child.stderr.setEncoding('utf8').on('data', (text) => { errors = (errors + text).slice(-1024); });
   await once(child, 'spawn');
   const ready = await eventually(() => {
-    assert.equal(child.exitCode, null, `LAN test service exited while starting: ${executable}`);
+    assert.equal(child.exitCode, null, `LAN test service exited while starting: ${executable}\n${errors}`);
     return output.match(pattern)?.[1];
   }, `LAN test service startup: ${executable}`);
   return { ready, stop, output: () => output };
@@ -98,14 +99,12 @@ function bitmap(pixel) {
 }
 
 async function startVault(t, directory, appOrigin) {
-  await mkdir(directory);
-  const reserved = createServer();
-  const receiverPort = await listen(reserved);
-  await new Promise(resolveClose => reserved.close(resolveClose));
+  await mkdir(directory, { mode: 0o700 });
   const receiver = resolve(process.env.VAULT_RECEIVER_BIN);
   const peer = fileURLToPath(new URL('../tools/lan-signaling-pilot/peer.py', import.meta.url));
   const ownerId = `lan-${randomUUID()}`;
   const vault = join(directory, 'vault');
+  const socketPath = join(directory, 'receiver.sock');
   const tokenPath = join(directory, 'bridge-token');
   const secretPath = join(directory, 'pairing-key');
   const token = randomBytes(32).toString('hex');
@@ -114,14 +113,31 @@ async function startVault(t, directory, appOrigin) {
   await writeFile(secretPath, secret + '\n', { mode: 0o600 });
   const ownerOptions = ['--data-root', vault, '--owner-id', ownerId];
   const receiverProcess = await start(t, receiver, ['serve-lan', ...ownerOptions,
-    '--port', String(receiverPort), '--token-file', tokenPath], /^PUBLIC_KEY_SHA256=([a-f0-9]{64})$/m);
+    '--socket', socketPath, '--token-file', tokenPath], /^PUBLIC_KEY_SHA256=([a-f0-9]{64})$/m);
   const peerProcess = await start(t, process.env.LAN_PILOT_PYTHON, [peer, '--bind', loopback,
     '--relay-host', relayHost, '--port', '0', '--app-origin', appOrigin, '--key-file', secretPath,
-    '--receiver-port', String(receiverPort), '--receiver-token-file', tokenPath, '--telemetry'],
+    '--receiver-socket', socketPath, '--receiver-token-file', tokenPath, '--telemetry'],
   /listening at http:\/\/vault-test\.local:(\d+)\/relay/);
 
-  return { receiver, receiverPort, receiverProcess, peerProcess, ownerOptions, token, secret,
+  return { receiver, socketPath, receiverProcess, peerProcess, ownerOptions, token, secret,
     fingerprint: receiverProcess.ready, relayPort: peerProcess.ready };
+}
+
+async function readUploadStatus(vault, uploadID) {
+  const response = await new Promise((resolveResponse, reject) => {
+    const request = httpRequest({
+      socketPath: vault.socketPath, path: `/api/lan-v1/uploads/${uploadID}`,
+      headers: { Host: 'localhost', Authorization: `Bearer ${vault.token}` },
+      signal: AbortSignal.timeout(5000),
+    }, resolveResponse);
+    request.once('error', reject);
+    request.end();
+  });
+  assert.equal(response.statusCode, 200);
+  let json = '';
+  response.setEncoding('utf8');
+  for await (const text of response) json += text;
+  return JSON.parse(json);
 }
 
 test('Chrome resumes originals and keeps pending WebRTC uploads bound to their paired Vault', {
@@ -130,11 +146,12 @@ test('Chrome resumes originals and keeps pending WebRTC uploads bound to their p
     'Set VAULT_RECEIVER_BIN, CHROME_BINARY, LAN_PILOT_PYTHON, and VAULT_LAN_WEB_ROOT.',
   timeout: 90_000,
 }, async (t) => {
-  const scratch = await mkdtemp(join(tmpdir(), 'photo-vault-lan-test-'));
+  // Use a short canonical path within macOS's Unix-domain socket path limit.
+  const scratch = await mkdtemp('/private/tmp/pv-lan-test-');
   t.after(() => rm(scratch, { recursive: true, force: true }));
   const shell = await serveShell(t, scratch);
   const firstVault = await startVault(t, join(scratch, 'first-vault'), shell.origin);
-  const { receiver, receiverPort, receiverProcess, peerProcess, ownerOptions, token, fingerprint } = firstVault;
+  const { receiver, receiverProcess, peerProcess, ownerOptions, fingerprint } = firstVault;
   const page = await launchChrome(t, [`--ignore-certificate-errors-spki-list=${shell.trust}`,
     `--host-resolver-rules=MAP ${relayHost} ${loopback}`]);
   await page.navigate(shell.origin);
@@ -218,11 +235,8 @@ test('Chrome resumes originals and keeps pending WebRTC uploads bound to their p
   await page.selectFiles('#file-picker', [originalPath]);
   const uploadID = await waitForBrowser(() => page.evaluate('window.testInterruptedUpload'), 'the interrupted upload');
 
-  const status = await fetch(`http://${loopback}:${receiverPort}/api/lan-v1/uploads/${uploadID}`, {
-    headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000),
-  });
-  assert.equal(status.status, 200);
-  assert.ok((await status.json()).received.includes(0), 'the first chunk was durable across the disconnect');
+  const status = await readUploadStatus(firstVault, uploadID);
+  assert.ok(status.received.includes(0), 'the first chunk was durable across the disconnect');
   const verifiedIDs = () => page.evaluate(`Array.from(document.querySelectorAll('[data-upload-state="verified"]'),
     item => item.dataset.uploadId.toLowerCase())`);
   let resumeClick = false;

@@ -45,8 +45,9 @@ the reviewed encrypted transport is available.
 The [LAN upload mode](lan-signaling.md#paired-upload) uses the same operation
 payloads, chunk sizes, durable ACKs and receipt format over WebRTC. Only
 authenticated paired sessions can open an upload channel. An allowlisted
-loopback bridge supplies a separate bearer for `/api/lan-v1` and restricts all
-operations to one configured `lan-<uuid>` owner. The PWA checks the pinned
+bridge uses a Unix socket in an account-private directory and supplies a
+separate bearer for `/api/lan-v1`. It restricts all operations to one
+configured `lan-<uuid>` owner. The PWA checks the pinned
 signing key before transferring a source and checks the signed receipt before
 marking it verified. Only the HTML, script and other public shell assets are
 published to the HTTPS frontend. The Cloudflare upload API remains fixture-only.

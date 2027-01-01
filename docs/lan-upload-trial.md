@@ -18,7 +18,7 @@ swift build --package-path services/mac
 npm --prefix web ci
 VITE_VAULT_TRANSPORT=lan npm --prefix web run build
 
-trial="$(mktemp -d)"
+trial="$(mktemp -d /private/tmp/pv-lan.XXXXXXXX)"
 python3 -m venv "$trial/venv"
 "$trial/venv/bin/python" -m pip install -r tools/lan-signaling-pilot/requirements.txt
 "$trial/venv/bin/python" tools/lan-signaling-pilot/peer.py --generate-key "$trial/pairing.key"
@@ -28,12 +28,15 @@ owner="lan-$(uuidgen | tr '[:upper:]' '[:lower:]')"
 
 Run `VaultReceiver` in the first terminal. Keep the same owner ID and Vault root
 on restart. Record the printed `PUBLIC_KEY_SHA256` pin to verify pairing on the
-phone. The receiver port is local to the Mac.
+phone. The receiver and peer run as the same Mac account. Their Unix socket
+lives inside the private trial directory. Use a short absolute socket path.
+If a previous run leaves a socket entry behind, use a fresh socket filename
+in both commands and keep the same Vault root and owner ID.
 
 ```sh
 services/mac/.build/debug/VaultReceiver serve-lan \
   --owner-id "$owner" --data-root "$trial/vault" \
-  --port 8766 --token-file "$trial/receiver.token"
+  --socket "$trial/receiver.sock" --token-file "$trial/receiver.token"
 ```
 
 Run the signaling peer in a second terminal using the same `trial` path. Set
@@ -45,7 +48,7 @@ HTTPS origin for `app_origin`.
 "$trial/venv/bin/python" tools/lan-signaling-pilot/peer.py \
   --bind "$mac_lan_ip" --relay-host "$mac_bonjour" --port 8765 \
   --app-origin "$app_origin" --key-file "$trial/pairing.key" \
-  --receiver-port 8766 --receiver-token-file "$trial/receiver.token"
+  --receiver-socket "$trial/receiver.sock" --receiver-token-file "$trial/receiver.token"
 ```
 
 ## Pair and check Android Chrome

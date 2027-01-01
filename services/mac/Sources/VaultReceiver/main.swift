@@ -34,17 +34,18 @@ enum VaultReceiverCommand {
             }
         case "serve-lan":
             let options = try parseOptions(Array(arguments.dropFirst()))
-            guard Set(options.keys) == Set(["token-file", "owner-id", "port", "data-root"]),
+            guard Set(options.keys) == Set(["token-file", "owner-id", "socket", "data-root"]),
                   let tokenPath = options["token-file"], let ownerID = options["owner-id"],
-                  let rawPort = options["port"], let port = Int(rawPort),
-                  (1...65_535).contains(port), String(port) == rawPort,
+                  let socketPath = options["socket"],
                   let rootPath = options["data-root"], !rootPath.isEmpty,
-                  isLANOwnerID(ownerID) else { throw CLIError.invalidArguments }
+                  isLANOwnerID(ownerID), LANUnixSocketPath.isSafeAndUnused(socketPath) else {
+                throw CLIError.invalidArguments
+            }
             let token = try readPrivateCapability(at: tokenPath)
             let store = try VaultStore(root: URL(fileURLWithPath: rootPath, isDirectory: true), ownerID: ownerID)
             let fingerprint = try ReceiverApplication.signingKeyFingerprint(for: await store.session(), ownerID: ownerID)
-            let app = try await ReceiverApplication.makeLAN(store: store, token: token, port: port)
-            try await runServer(app, port: port, fingerprint: fingerprint)
+            let app = try await ReceiverApplication.makeLAN(store: store, token: token)
+            try await runLANServer(app, socketPath: socketPath, fingerprint: fingerprint)
         case "export-lan":
             let raw = Array(arguments.dropFirst())
             guard raw.count == 6 || raw.count == 7 else { throw CLIError.invalidArguments }
@@ -167,6 +168,31 @@ enum VaultReceiverCommand {
             (48...57).contains($0) || (97...102).contains($0)
         }) else { throw CLIError.invalidConfiguration }
         return String(decoding: bytes.prefix(64), as: UTF8.self)
+    }
+
+    private static func runLANServer(_ app: Application, socketPath: String, fingerprint: String) async throws {
+        let previousMask = umask(0o177)
+        do {
+            try await app.server.start(address: .unixDomainSocket(path: socketPath))
+        } catch {
+            _ = umask(previousMask)
+            try? await app.asyncShutdown()
+            throw error
+        }
+        _ = umask(previousMask)
+        guard LANUnixSocketPath.isPrivateSocket(socketPath) else {
+            try? await app.asyncShutdown()
+            throw CLIError.invalidConfiguration
+        }
+        let startup = "PUBLIC_KEY_SHA256=\(fingerprint)\nLISTENING=unix:\(socketPath)\n"
+        FileHandle.standardOutput.write(Data(startup.utf8))
+        do {
+            try await app.server.onShutdown.get()
+        } catch {
+            try? await app.asyncShutdown()
+            throw error
+        }
+        try await app.asyncShutdown()
     }
 
     private static func runServer(_ app: Application, port: Int, fingerprint: String) async throws {

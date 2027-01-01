@@ -57,12 +57,12 @@ the paired key. A deadline bounds connections that never open a channel.
 Established channels close after inactivity. The key grants upload and upload
 status for the configured vault. Keep it with trusted devices that share this
 vault. The sidecar reassembles a bounded request and forwards the allowed
-operation to a single fixed `127.0.0.1` Swift receiver with an independent
+operation to Swift over a Unix socket in a directory private to the Mac
+account. The sidecar validates the socket and directory and uses a separate
 runtime credential. The receiver binds its API to one stable LAN owner and
-acknowledges chunks only
-after the existing storage and ledger commit. Swift serves no web files in
-LAN mode. The signaling HTTP page relays encrypted connection messages and
-has access to neither media nor the receiver credential. Publish only the
+acknowledges chunks only after the existing storage and ledger commit. Swift
+serves no web files in LAN mode. The signaling HTTP page relays encrypted
+connection messages. Publish only the
 PWA's static assets to the approved HTTPS origin.
 
 See [Run the paired upload trial](lan-upload-trial.md) for Android Chrome and

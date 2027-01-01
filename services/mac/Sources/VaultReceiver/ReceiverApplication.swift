@@ -43,12 +43,12 @@ public enum ReceiverApplication {
         return app
     }
 
-    public static func makeLAN(store: VaultStore, token: String, port: Int) async throws -> Application {
-        guard isValidToken(token), (1...65_535).contains(port) else {
+    public static func makeLAN(store: VaultStore, token: String) async throws -> Application {
+        guard isValidToken(token) else {
             throw ReceiverConfigurationError.invalidConfiguration
         }
-        let app = try await makeServer(port: port)
-        app.middleware.use(LANReceiverMiddleware(port: port, token: token), at: .end)
+        let app = try await makeServer(port: 0)
+        app.middleware.use(LANReceiverMiddleware(token: token), at: .end)
         registerUploadRoutes(app.grouped("api", "lan-v1"), store: store, fixtureOnly: false)
         return app
     }
@@ -382,7 +382,6 @@ private struct ReceiverMiddleware: AsyncMiddleware {
 }
 
 private struct LANReceiverMiddleware: AsyncMiddleware {
-    let port: Int
     let token: String
     private let gate = RequestGate(limit: 8)
 
@@ -407,7 +406,7 @@ private struct LANReceiverMiddleware: AsyncMiddleware {
 
     private func rejection(for request: Request) -> Response? {
         let hosts = request.headers[canonicalForm: "host"]
-        guard hosts.count == 1, hosts[0] == "127.0.0.1:\(port)" else {
+        guard hosts.count == 1, hosts[0] == "localhost" else {
             return lanErrorResponse(code: "invalid_origin", status: 403)
         }
         guard request.headers[canonicalForm: "origin"].isEmpty else {

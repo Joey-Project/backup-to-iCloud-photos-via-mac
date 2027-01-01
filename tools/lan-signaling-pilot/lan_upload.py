@@ -66,6 +66,66 @@ def read_receiver_token(path: Path) -> str:
         os.close(descriptor)
 
 
+def validate_receiver_socket(path: str | Path, *, require_socket: bool) -> Path:
+    raw_path = os.fspath(path)
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path
+        or not os.path.isabs(raw_path)
+        or raw_path != os.path.normpath(raw_path)
+        or raw_path != os.path.realpath(raw_path)
+    ):
+        raise ValueError("receiver socket path must be canonical and absolute")
+    socket_path = Path(raw_path)
+    parent = socket_path.parent
+    try:
+        immediate = os.lstat(parent)
+    except OSError:
+        raise ValueError("receiver socket parent directory is unavailable") from None
+    if (
+        not stat.S_ISDIR(immediate.st_mode)
+        or immediate.st_uid != os.geteuid()
+        or stat.S_IMODE(immediate.st_mode) != 0o700
+    ):
+        raise ValueError("receiver socket parent must be an euid-owned 0700 directory")
+
+    directory = parent.parent
+    while True:
+        try:
+            info = os.lstat(directory)
+        except OSError:
+            raise ValueError("receiver socket ancestor is unavailable") from None
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()}:
+            raise ValueError("receiver socket ancestors must be root or euid owned directories")
+        mode = stat.S_IMODE(info.st_mode)
+        is_private_tmp = (
+            str(directory) == "/private/tmp"
+            and info.st_uid == 0
+            and bool(info.st_mode & stat.S_ISVTX)
+        )
+        if mode & 0o022 and not is_private_tmp:
+            raise ValueError("receiver socket ancestor is writable by an untrusted user")
+        if directory == Path(directory.anchor):
+            break
+        directory = directory.parent
+
+    try:
+        final = os.lstat(socket_path)
+    except FileNotFoundError:
+        if require_socket:
+            raise
+        return socket_path
+    except OSError:
+        raise ValueError("receiver socket entry cannot be inspected") from None
+    if (
+        not stat.S_ISSOCK(final.st_mode)
+        or final.st_uid != os.geteuid()
+        or final.st_mode & 0o077
+    ):
+        raise ValueError("receiver socket must be an owner-only euid-owned Unix socket")
+    return socket_path
+
+
 def _strict_json(raw: bytes) -> Any:
     def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -147,13 +207,15 @@ def _fixed_reply(request_id: str, status: int, error: str) -> str:
     return _encode_reply(request_id, status, {"error": error})
 
 
-async def forward_request(port: int, token: str, request: UploadRequest, body: bytes) -> str:
-    if type(port) is not int or not 1 <= port <= 65_535:
-        raise ValueError("receiver port must be explicit")
+async def forward_request(socket_path: str | Path, token: str, request: UploadRequest, body: bytes) -> str:
     if RECEIVER_TOKEN_RE.fullmatch(token.encode("ascii", "strict")) is None:
         raise ValueError("invalid receiver token")
     validate_request_body(request, body)
-    url = f"http://127.0.0.1:{port}/api/lan-v1{request.path}"
+    try:
+        socket_path = validate_receiver_socket(socket_path, require_socket=True)
+    except (OSError, ValueError):
+        return _fixed_reply(request.request_id, 503, "upstream_unavailable")
+    url = f"http://localhost/api/lan-v1{request.path}"
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
@@ -163,8 +225,10 @@ async def forward_request(port: int, token: str, request: UploadRequest, body: b
         headers["Content-Type"] = request.content_type
     timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS, connect=3.0, sock_read=10.0)
     try:
+        connector = aiohttp.UnixConnector(path=str(socket_path))
         async with aiohttp.ClientSession(
             timeout=timeout,
+            connector=connector,
             trust_env=False,
             auto_decompress=False,
             skip_auto_headers={"User-Agent"},
@@ -200,7 +264,7 @@ async def forward_request(port: int, token: str, request: UploadRequest, body: b
         return _fixed_reply(request.request_id, 503, "upstream_unavailable")
 
 
-async def serve_upload_channel(channel: Any, port: int, token: str, on_terminal: Any) -> None:
+async def serve_upload_channel(channel: Any, socket_path: str | Path, token: str, on_terminal: Any) -> None:
     """Consume one serialized request at a time from an ordered reliable channel."""
     if (
         channel.label != "vault-upload-v1"
@@ -264,7 +328,7 @@ async def serve_upload_channel(channel: Any, port: int, token: str, on_terminal:
             if not queue.empty():
                 raise ValueError("interleaved request frame")
             awaiting_response = True
-            reply = await forward_request(port, token, request, body_bytes)
+            reply = await forward_request(socket_path, token, request, body_bytes)
             if protocol_closed:
                 return
             if len(reply.encode("utf-8")) > MAX_REPLY_BYTES:
