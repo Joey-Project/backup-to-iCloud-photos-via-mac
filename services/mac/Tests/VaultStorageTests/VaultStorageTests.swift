@@ -281,6 +281,28 @@ final class VaultStorageTests: XCTestCase {
         }
     }
 
+    func testExportRejectsUploadWithInconsistentObjectIdentity() async throws {
+        let root = try makeRoot()
+        let store = try VaultStore(root: root)
+        let bytes = Data("synthetic export identity".utf8)
+        let upload = try await store.create(requestId: UUID(), sha256: sha256(bytes), size: bytes.count)
+        _ = try await store.putChunk(uploadID: upload.uploadId, index: 0, data: bytes)
+        _ = try await store.commit(uploadID: upload.uploadId)
+
+        let database = try SQLiteDatabase(url: root.appendingPathComponent("vault.sqlite3"))
+        let tamper = try database.statement(
+            "UPDATE uploads SET object_id = ? WHERE upload_id = ?",
+            values: [.text(UUID().uuidString.lowercased()), .text(upload.uploadId.uuidString.lowercased())]
+        )
+        _ = try tamper.step()
+
+        let destination = root.appendingPathComponent("inconsistent-export.bin")
+        await assertStorageError(.integrityFailure) {
+            try await store.export(uploadID: upload.uploadId, to: destination)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+    }
+
     private func makeRoot() throws -> URL {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("vault-storage-tests-\(UUID().uuidString)", isDirectory: true)
