@@ -18,7 +18,9 @@ mini (`Macmini9,1`) on macOS 27.2.1 with Swift 6.4.2, Node.js 25.8.2, and Chrome
 | iCloud.com original read-back | PASS | After enabling iCloud Photos with a dedicated Apple Account, the operator confirmed that the synthetic photo appeared on iCloud.com and downloaded its unmodified original. The download matched the Mac receiver's recovered file and the checked-in PNG byte for byte. |
 | Access pilot receiver | PASS (local tests) | Swift tests covered the Access host and origin checks, fixture-only persistence, isolated receipt owner, RS256 JWT verification and claim failures, and signing-key rotation with generated test keys. |
 | Access pilot in isolated Chrome | PASS (simulated edge) | A loopback HTTPS test served the pilot PWA and an API fixture on separate origins. Chrome required the login cookie, completed CORS preflight, uploaded the bundled PNG, verified a signed fixture receipt, and kept API responses out of the service worker cache. |
-| Live Cloudflare | NOT RUN | The [Access pilot](cloudflare-access-pilot.md) describes the operator-run synthetic test with hosted Pages, Access, and Tunnel. |
+| Live Cloudflare upload and Mac read-back | PASS | The fixture-only Pages deployment used Cloudflare Access and the Mac mini's existing Tunnel. The receiver durably committed one 475-byte upload and recorded its signed receipt. With the receiver stopped, `export-access` recovered a file that matched the checked-in PNG byte for byte. The receiver restarted with the same signing key. |
+| Live Safari on a physical phone | PASS | The operator paired Safari with the Mac's signing-key fingerprint and uploaded the bundled fixture. The operator's browser capture showed `Durable receipt verified` for the same upload ID used for the Mac export. |
+| Live Cloudflare edge controls | PASS | An unauthenticated upload request was redirected to Access. API preflight returned a credentialed CORS grant for the configured frontend and no grant for the `pages.dev` origin. The exact API-host cache bypass rule and the connector's Access-required route were confirmed by read-back. |
 
 The Photos acceptance followed the [isolated import procedure](isolated-photos-import.md)
 on macOS 27.2.1 (26B131). The signed probe was built at
@@ -29,3 +31,9 @@ export, the Photos unmodified original, and the iCloud.com download were each
 `d5a71e8d89040b8861be4ccb7e224beaafbc691a8b0920176a39018dd471d70f`.
 The cloud result applies to this single synthetic file and the iCloud.com
 unmodified-original download path.
+
+The live Cloudflare pilot ran on January 1, 2027, using source
+`805d19e416c2a4789e2795eb7ff0b425857b6393`. All eight served Pages assets matched
+the staged artifact. The recovered upload had the same 475-byte length and
+SHA-256 as the fixture listed above. The test ended at Mac read-back and did
+not invoke the Photos importer.
