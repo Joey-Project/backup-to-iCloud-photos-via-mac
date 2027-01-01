@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import NIOCore
 import Vapor
@@ -8,6 +9,58 @@ import XCTest
 @testable import VaultReceiver
 
 final class ReceiverApplicationTests: XCTestCase {
+    func testLANUnixSocketPathRequiresPrivateCanonicalUnusedPath() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/vlt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertEqual(chmod(root.path, 0o700), 0)
+        let socketPath = root.appendingPathComponent("receiver.sock").path
+        XCTAssertTrue(LANUnixSocketPath.isSafeAndUnused(socketPath))
+        XCTAssertFalse(LANUnixSocketPath.isPrivateSocket(socketPath))
+        XCTAssertFalse(LANUnixSocketPath.isSafeAndUnused(root.path + "/../" + root.lastPathComponent + "/receiver.sock"))
+        XCTAssertEqual(chmod(root.path, 0o755), 0)
+        XCTAssertFalse(LANUnixSocketPath.isSafeAndUnused(socketPath))
+        XCTAssertEqual(chmod(root.path, 0o700), 0)
+        try Data("existing".utf8).write(to: URL(fileURLWithPath: socketPath))
+        XCTAssertFalse(LANUnixSocketPath.isSafeAndUnused(socketPath))
+    }
+
+    func testLANReceiverIsIsolatedAndRejectsAllOriginsAndProxyHeaders() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vault-lan-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ownerID = "lan-\(UUID().uuidString.lowercased())"
+        let token = String(repeating: "a", count: 64)
+        let store = try VaultStore(root: root.appendingPathComponent("vault"), ownerID: ownerID)
+        let app = try await ReceiverApplication.makeLAN(store: store, token: token)
+        defer { Task { try? await app.asyncShutdown() } }
+
+        try await app.test(.GET, "/api/lan-v1/session", headers: lanHeaders(token: token)) { response in
+            XCTAssertEqual(response.status, .ok)
+            XCTAssertEqual(response.headers.first(name: "cache-control"), "no-store")
+            XCTAssertEqual(try response.content.decode(SessionResponse.self).ownerId, ownerID)
+        }
+        try await app.test(.GET, "/api/lan-v1/session", headers: lanHeaders()) { response in
+            XCTAssertEqual(response.status, .unauthorized)
+        }
+        var withOrigin = lanHeaders(token: token)
+        withOrigin.add(name: "Origin", value: "http://localhost")
+        try await app.test(.GET, "/api/lan-v1/session", headers: withOrigin) { response in
+            XCTAssertEqual(response.status, .forbidden)
+        }
+        var forwarded = lanHeaders(token: token)
+        forwarded.add(name: "X-Forwarded-For", value: "127.0.0.1")
+        try await app.test(.GET, "/api/lan-v1/session", headers: forwarded) { response in
+            XCTAssertEqual(response.status, .forbidden)
+        }
+        try await app.test(.GET, "/api/local-v1/session", headers: lanHeaders(token: token)) { response in
+            XCTAssertEqual(response.status, .notFound)
+        }
+        try await app.test(.GET, "/health", headers: lanHeaders(token: token)) { response in
+            XCTAssertEqual(response.status, .notFound)
+        }
+    }
+
     func testSessionIsNoStoreAndStaticWebCanBeCached() async throws {
         try await withReceiver { app, token in
             try await app.test(
@@ -151,6 +204,13 @@ private func headers(token: String? = nil) -> HTTPHeaders {
     if let token {
         headers.add(name: "Authorization", value: "Bearer \(token)")
     }
+    return headers
+}
+
+private func lanHeaders(token: String? = nil) -> HTTPHeaders {
+    var headers = HTTPHeaders()
+    headers.add(name: "Host", value: "localhost")
+    if let token { headers.add(name: "Authorization", value: "Bearer \(token)") }
     return headers
 }
 

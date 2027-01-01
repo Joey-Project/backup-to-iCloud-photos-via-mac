@@ -35,7 +35,8 @@ export function parseAccessConfiguration(apiOrigin, webOrigin) {
   return { apiOrigin: normalizedApiOrigin, webOrigin: normalizedWebOrigin };
 }
 
-export function getTransportMode(accessConfiguration, locationOrigin) {
+export function getTransportMode(accessConfiguration, locationOrigin, configuredMode = "") {
+  if (configuredMode === "lan") return "lan";
   if (accessConfiguration && locationOrigin === accessConfiguration.webOrigin) return "access";
 
   let location;
@@ -70,7 +71,7 @@ export function isPilotFixtureManifest(sha256, size) {
 }
 
 export function isAllowedTaskForTransport(transportMode, sha256, size, body = null, bundledFixture = null) {
-  if (transportMode === "local") return true;
+  if (transportMode === "local" || transportMode === "lan") return true;
   if (transportMode !== "access" || !isPilotFixtureManifest(sha256, size)) return false;
   return body === null || (bundledFixture !== null && body === bundledFixture);
 }

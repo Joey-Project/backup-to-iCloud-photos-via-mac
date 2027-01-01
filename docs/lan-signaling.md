@@ -1,8 +1,10 @@
 # LAN-first backup design
 
-An installed PWA should be able to back up to a paired Mac on the same reachable
-LAN while the WAN is down. The PWA loads over HTTPS and precaches its application
-shell. The Mac advertises its normal Bonjour hostname. Pairing records the
+The PWA prioritizes a direct connection to a paired Mac on the same reachable
+LAN. Start with foreground upload in Android Chrome while the internet is
+available. Starting the installed PWA with the WAN down is a later acceptance
+test. The PWA loads over HTTPS and precaches its application shell. The Mac
+advertises its normal Bonjour hostname. Pairing records the
 explicit `.local` host and port, so the browser does not have to enumerate
 devices or use public DNS to find the Mac. LAN signaling and the photo transfer
 use separate channels.
@@ -27,7 +29,44 @@ use separate channels.
    returns the answer.
 4. WebRTC carries the encrypted DataChannel directly to the Mac. The LAN path
    configures no STUN or TURN server. If the Mac or LAN is unavailable, preserve
-   pending work. The Cloudflare Access pilot retains its synthetic-only scope.
+   pending work locally. The Cloudflare Access pilot retains its synthetic-only
+   scope. The LAN PWA never falls back to uploading original bytes over HTTP.
+
+## Paired upload
+
+The LAN build uses the same foreground queue, upload operations and signed
+receipt checks as the loopback build. The browser verifies the enrolled Mac's
+P-256 signing-key pin before running the queue. A transient disconnect leaves
+files eligible to resume in the same page. If the page has lost access to a
+source, reselect it and let the PWA compare the full size and digest before
+resuming. After reconnecting, upload status on the Mac decides which chunks
+are still needed. The queue stores task metadata in the browser. An upload
+stays bound to its enrolled endpoint and receipt pin. Re-pairing stops active
+work for the old Vault and keeps its pending tasks available for that Vault.
+
+The `vault-upload-v1` channel is reliable and ordered. It carries one request
+at a time, starting with a JSON header `{id, method, path, size}`. The path and
+method select one of the five upload operations in the contract. Raw request
+bytes follow in binary frames of at most 16 KiB. Each 4 MiB upload chunk remains
+one operation across all of its frames. The peer replies once with JSON
+`{id, status, body}`. The browser checks the operation's expected response and
+validates the signature on the `DURABLE` receipt.
+
+The sidecar accepts the upload channel following authenticated signaling for
+the paired key. A deadline bounds connections that never open a channel.
+Established channels close after inactivity. The key grants upload and upload
+status for the configured vault. Keep it with trusted devices that share this
+vault. The sidecar reassembles a bounded request and forwards the allowed
+operation to Swift over a Unix socket in a directory private to the Mac
+account. The sidecar validates the socket and directory and uses a separate
+runtime credential. The receiver binds its API to one stable LAN owner and
+acknowledges chunks only after the existing storage and ledger commit. Swift
+serves no web files in LAN mode. The signaling HTTP page relays encrypted
+connection messages. Publish only the
+PWA's static assets to the approved HTTPS origin.
+
+See [Run the paired upload trial](lan-upload-trial.md) for Android Chrome and
+Mac read-back steps.
 
 ## Synthetic signaling pilot
 
@@ -71,8 +110,8 @@ Set `pilot_lan_ip` to the Mac's private interface address, `pilot_relay_host`
 to its Bonjour `.local` hostname, and `pilot_https_origin` to the dedicated
 HTTPS origin. In the pilot app, enter the relay hostname and port and the
 generated key using a trusted local channel. Stop the listener and discard
-the temporary key when testing is complete. Production enrollment and WebRTC
-photo upload are subsequent work.
+the temporary key when testing is complete. The default peer mode handles only
+the fixed probe. Use separate credentials for a paired upload trial.
 
 Run the focused tests with the same dependencies. The Python suite uses a
 loopback listener and synthetic WebRTC peers. The Node suite checks browser
@@ -119,7 +158,8 @@ button, and one click completed the encrypted offer and answer and the synthetic
 echo. Mac telemetry confirmed both steps. This run kept the WAN up and the app
 in a Safari tab. The installed iPhone XS offline check remains open.
 
-Use this acceptance list and the [repository review rules](../AGENTS.md) for
-`@codex review`. Review the signaling pilot before attaching the real upload
-queue. Separately verify automatic resume, fallback when source access is lost,
-and unchanged original bytes on the Mac for that next delivery.
+Use the [repository review rules](../AGENTS.md) for `@codex review`. Verify that
+only paired sessions reach the upload channel and only allowlisted operations
+reach the owner-scoped receiver. Check the bounds on partial frames and the
+durable ACK and receipt path. Check auto-resume while a file is available,
+reselection after file access is lost, and byte-for-byte Mac recovery.

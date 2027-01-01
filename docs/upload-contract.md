@@ -40,6 +40,18 @@ that JWT and redirects only to the configured Pages origin. Only the pilot's
 vault and receipt owner ID. Keep personal media on the local workflow until
 the reviewed encrypted transport is available.
 
+## Paired LAN transport
+
+The [LAN upload mode](lan-signaling.md#paired-upload) uses the same operation
+payloads, chunk sizes, durable ACKs and receipt format over WebRTC. Only
+authenticated paired sessions can open an upload channel. An allowlisted
+bridge uses a Unix socket in an account-private directory and supplies a
+separate bearer for `/api/lan-v1`. It restricts all operations to one
+configured `lan-<uuid>` owner. The PWA checks the pinned
+signing key before transferring a source and checks the signed receipt before
+marking it verified. Only the HTML, script and other public shell assets are
+published to the HTTPS frontend. The Cloudflare upload API remains fixture-only.
+
 ## Persistence and Photos
 
 Write bounded chunks to staging on the object volume. Synchronize bytes and directories around no-replace publication, then record the chunk before acknowledging it. Assemble in index order, independently verify length and SHA-256, durably publish without replacement, and commit the object and upload ledger rows before returning a signed receipt. If the process stops between file publication and SQLite commit, recover only an exact verified object. Expose missing or corrupt committed objects as errors. Retain failed records, never delete committed objects automatically, and keep local verification and export separate from the HTTP service.

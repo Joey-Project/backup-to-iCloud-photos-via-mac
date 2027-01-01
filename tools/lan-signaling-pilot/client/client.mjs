@@ -100,15 +100,16 @@ export async function decryptEnvelope(packet, key, type, cryptoApi = globalThis.
 }
 
 export class PairingStore {
-  constructor(indexedDb = globalThis.indexedDB) {
+  constructor(indexedDb = globalThis.indexedDB, databaseName = "home-photo-vault-lan-pilot") {
     this.indexedDb = indexedDb;
+    this.databaseName = databaseName;
     this.databasePromise = null;
   }
 
   open() {
     if (this.databasePromise) return this.databasePromise;
     this.databasePromise = new Promise((resolve, reject) => {
-      const request = this.indexedDb.open("home-photo-vault-lan-pilot", 1);
+      const request = this.indexedDb.open(this.databaseName, 1);
       request.onupgradeneeded = () => {
         const database = request.result;
         if (!database.objectStoreNames.contains("pairing")) database.createObjectStore("pairing");
@@ -191,7 +192,7 @@ function bytesFromMessage(data) {
 
 export class SignalingPilot {
   constructor({ window, document, navigator, cryptoApi = globalThis.crypto, store, onState = () => {}, disconnectGraceMs = 10000,
-    rtcFactory = configuration => new RTCPeerConnection(configuration) }) {
+    rtcFactory = configuration => new RTCPeerConnection(configuration), probe = true, onChannel = () => {} }) {
     this.window = window;
     this.document = document;
     this.navigator = navigator;
@@ -206,6 +207,8 @@ export class SignalingPilot {
     this.disconnectTimer = null;
     this.disconnectGraceMs = disconnectGraceMs;
     this.rtcFactory = rtcFactory;
+    this.probe = probe;
+    this.onChannel = onChannel;
     this.attemptContext = null;
     this.generation = 0;
     this.probePassed = false;
@@ -352,10 +355,15 @@ export class SignalingPilot {
 
       peer = this.rtcFactory({ iceServers: [] });
       this.peer = peer;
-      channel = peer.createDataChannel("probe");
+      channel = peer.createDataChannel(this.probe ? "probe" : "vault-upload-v1", { ordered: true });
       this.channel = channel;
       channel.binaryType = "arraybuffer";
       peer.addEventListener("connectionstatechange", () => this.handlePeerState(peer));
+      if (!this.probe) {
+        channel.addEventListener("close", () => {
+          if (this.channel === channel) this.handlePeerFailure(peer);
+        });
+      }
 
       const session = this.cryptoApi.randomUUID();
       if (!isUuidV4(session)) throw new Error("Invalid session id");
@@ -392,7 +400,12 @@ export class SignalingPilot {
       if (channel.readyState !== "open") {
         await waitFor(channel, "open", () => channel.readyState === "open", EVENT_TIMEOUT_MS, signal);
       }
-      this.setState("transferring");
+      this.setState(this.probe ? "transferring" : "connected");
+      if (!this.probe) {
+        this.probePassed = true;
+        this.onChannel(channel);
+        return true;
+      }
       const received = waitFor(channel, "message", () => true, EVENT_TIMEOUT_MS, signal);
       channel.send(FIXTURE.slice().buffer);
       const response = await received;
@@ -421,7 +434,7 @@ export class SignalingPilot {
     if (this.peer !== peer) return;
     if (peer.connectionState !== "disconnected") this.clearDisconnectGrace(peer);
     if (peer.connectionState === "connected") {
-      this.setState(this.probePassed ? "passed" : "connected");
+      this.setState(this.probe && this.probePassed ? "passed" : "connected");
       return;
     }
     if (peer.connectionState === "disconnected") {
@@ -554,6 +567,147 @@ export class SignalingPilot {
   }
 }
 
+const MAX_FRAME_BYTES = 16384;
+const MAX_MANIFEST_BYTES = 1024;
+const MAX_CHUNK_BYTES = 4194304;
+const UUID_V4_TEXT = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
+const API_UUID = new RegExp(`^${UUID_V4_TEXT}$`);
+
+function validateLanRequest(method, path, body) {
+  if (method === "GET" && (path === "/session" || new RegExp(`^/uploads/${UUID_V4_TEXT}$`).test(path))) return 0;
+  if (method === "POST" && path === "/uploads") {
+    const bytes = body instanceof Uint8Array ? body : typeof body === "string" ? textEncoder.encode(body) : new Uint8Array(body);
+    if (!bytes.length || bytes.length > MAX_MANIFEST_BYTES) throw new Error("Invalid manifest size");
+    let manifest;
+    try { manifest = JSON.parse(textDecoder.decode(bytes)); } catch { throw new Error("Invalid manifest JSON"); }
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) throw new Error("Invalid manifest object");
+    return bytes.length;
+  }
+  const match = /^\/uploads\/([0-9a-f-]{36})(?:\/chunks\/(\d{1,3})|\/commit)$/.exec(path);
+  if (!match || !API_UUID.test(match[1])) throw new Error("Invalid API route");
+  if (method === "POST" && path.endsWith("/commit")) return 0;
+  if (method === "PUT" && match[2] !== undefined) {
+    const size = body?.size ?? body?.byteLength ?? 0;
+    const index = Number(match[2]);
+    if (index > 127 || size < 1 || size > MAX_CHUNK_BYTES) throw new Error("Invalid chunk request");
+    return size;
+  }
+  throw new Error("Invalid API method");
+}
+
+export class LanApiTransport {
+  constructor({ timeoutMs = 120000, uuid = () => crypto.randomUUID() } = {}) {
+    this.timeoutMs = timeoutMs;
+    this.uuid = uuid;
+    this.channel = null;
+    this.pending = new Map();
+    this.busyChannel = null;
+  }
+
+  attach(channel) {
+    this.detach();
+    this.channel = channel;
+    channel.binaryType = "arraybuffer";
+    this.onMessage = event => this.receive(event.data);
+    this.onClose = () => this.failAll(new Error("LAN channel closed"));
+    channel.addEventListener("message", this.onMessage);
+    channel.addEventListener("close", this.onClose);
+    channel.addEventListener("error", this.onClose);
+  }
+
+  detach() {
+    if (this.channel && this.onMessage) this.channel.removeEventListener("message", this.onMessage);
+    if (this.channel && this.onClose) {
+      this.channel.removeEventListener("close", this.onClose);
+      this.channel.removeEventListener("error", this.onClose);
+    }
+    this.channel = null;
+    this.onMessage = null;
+    this.onClose = null;
+    this.failAll(new Error("LAN channel replaced"));
+  }
+
+  failAll(error, closeChannel = false) {
+    for (const item of this.pending.values()) {
+      clearTimeout(item.timer);
+      item.reject(error);
+    }
+    this.pending.clear();
+    if (closeChannel && this.channel?.readyState === "open") this.channel.close();
+  }
+
+  receive(data) {
+    if (typeof data !== "string" || new TextEncoder().encode(data).byteLength > MAX_FRAME_BYTES) return this.failAll(new Error("Invalid LAN reply frame"), true);
+    let reply;
+    try { reply = JSON.parse(data); } catch { return this.failAll(new Error("Malformed LAN reply"), true); }
+    if (!reply || typeof reply !== "object" || Array.isArray(reply) || typeof reply.id !== "string" ||
+        !API_UUID.test(reply.id) || !Number.isInteger(reply.status) || reply.status < 200 || reply.status > 599 ||
+        [204, 205, 304].includes(reply.status) || !reply.body || typeof reply.body !== "object" || Array.isArray(reply.body)) {
+      return this.failAll(new Error("Malformed LAN reply"), true);
+    }
+    const request = this.pending.get(reply.id);
+    if (!request) return this.failAll(new Error("Mismatched LAN reply"), true);
+    this.pending.delete(reply.id);
+    clearTimeout(request.timer);
+    request.resolve(new Response(JSON.stringify(reply.body), { status: reply.status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } }));
+  }
+
+  async sendBinary(bytes, requestId, channel) {
+    for (let offset = 0; offset < bytes.byteLength; offset += MAX_FRAME_BYTES) {
+      const frame = bytes.slice(offset, Math.min(offset + MAX_FRAME_BYTES, bytes.byteLength));
+      while (this.channel.bufferedAmount > MAX_FRAME_BYTES * 4) {
+        if (this.channel !== channel || channel.readyState !== "open") throw new Error("LAN channel closed");
+        if (!this.pending.has(requestId)) throw new Error("LAN request timed out");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      if (this.channel !== channel || channel.readyState !== "open") throw new Error("LAN channel closed");
+      if (!this.pending.has(requestId)) throw new Error("LAN request timed out");
+      this.channel.send(frame.buffer);
+    }
+  }
+
+  async request(method, path, body = null, expectedChannel = this.channel) {
+    const size = validateLanRequest(method, path, body);
+    if (!expectedChannel || this.channel !== expectedChannel || expectedChannel.readyState !== "open") throw new Error("LAN channel unavailable");
+    if (this.busyChannel === expectedChannel || this.pending.size !== 0) throw new Error("Only one LAN request may be in flight");
+    this.busyChannel = expectedChannel;
+    const channel = expectedChannel;
+    try {
+      const id = this.uuid();
+      if (!API_UUID.test(id)) throw new Error("Invalid request id");
+      const header = JSON.stringify({ id, method, path, size });
+      if (new TextEncoder().encode(header).byteLength > MAX_FRAME_BYTES) throw new Error("LAN request header too large");
+      const response = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error("LAN request timed out"));
+        }, this.timeoutMs);
+        this.pending.set(id, { resolve, reject, timer });
+      });
+      response.catch(() => {});
+      try {
+        if (this.channel !== channel || channel.readyState !== "open") throw new Error("LAN channel closed");
+        channel.send(header);
+        if (size) {
+          const bytes = body instanceof Blob ? new Uint8Array(await body.arrayBuffer()) :
+            body instanceof Uint8Array ? body : typeof body === "string" ? textEncoder.encode(body) : new Uint8Array(body);
+          if (this.channel !== channel || channel.readyState !== "open") throw new Error("LAN channel changed while reading body");
+          if (bytes.byteLength !== size) throw new Error("LAN body length changed");
+          await this.sendBinary(bytes, id, channel);
+        }
+      } catch (error) {
+        const request = this.pending.get(id);
+        if (request) clearTimeout(request.timer);
+        this.pending.delete(id);
+        throw error;
+      }
+      return await response;
+    } finally {
+      if (this.busyChannel === expectedChannel) this.busyChannel = null;
+    }
+  }
+}
+
 function stateText(state) {
   return ({
     unpaired: "Pair this browser to begin the synthetic LAN probe.",
@@ -640,4 +794,5 @@ async function boot() {
   await pilot.initialize();
 }
 
-if (typeof document !== "undefined" && typeof window !== "undefined") void boot();
+if (typeof document !== "undefined" && typeof window !== "undefined" &&
+    document.querySelector("#pairing-form") && document.querySelector("#status")) void boot();

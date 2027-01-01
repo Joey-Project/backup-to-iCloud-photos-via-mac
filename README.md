@@ -82,8 +82,10 @@ to validate a recovered synthetic original in a dedicated macOS test account.
 The [Cloudflare Access pilot](docs/cloudflare-access-pilot.md) describes the
 separate synthetic upload deployment and how to move its receiver or Tunnel.
 
-The [LAN-first backup design](docs/lan-signaling.md) describes the separate
-WebRTC signaling pilot and its offline iPhone acceptance criteria.
+The [LAN-first backup design](docs/lan-signaling.md) explains how the paired
+PWA sends originals directly to the Mac over WebRTC. Follow the
+[paired upload trial](docs/lan-upload-trial.md) for Android Chrome setup and
+original recovery on the Mac.
 
 ### Android
 

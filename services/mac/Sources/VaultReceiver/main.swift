@@ -32,6 +32,38 @@ enum VaultReceiverCommand {
             } else {
                 try await serve()
             }
+        case "serve-lan":
+            let options = try parseOptions(Array(arguments.dropFirst()))
+            guard Set(options.keys) == Set(["token-file", "owner-id", "socket", "data-root"]),
+                  let tokenPath = options["token-file"], let ownerID = options["owner-id"],
+                  let socketPath = options["socket"],
+                  let rootPath = options["data-root"], !rootPath.isEmpty,
+                  isLANOwnerID(ownerID), LANUnixSocketPath.isSafeAndUnused(socketPath) else {
+                throw CLIError.invalidArguments
+            }
+            let token = try readPrivateCapability(at: tokenPath)
+            let store = try VaultStore(root: URL(fileURLWithPath: rootPath, isDirectory: true), ownerID: ownerID)
+            let fingerprint = try ReceiverApplication.signingKeyFingerprint(for: await store.session(), ownerID: ownerID)
+            let app = try await ReceiverApplication.makeLAN(store: store, token: token)
+            try await runLANServer(app, socketPath: socketPath, fingerprint: fingerprint)
+        case "export-lan":
+            let raw = Array(arguments.dropFirst())
+            guard raw.count == 6 || raw.count == 7 else { throw CLIError.invalidArguments }
+            let options = try parseOptions(Array(raw.prefix(4)))
+            guard Set(options.keys) == Set(["owner-id", "data-root"]),
+                  let ownerID = options["owner-id"], isLANOwnerID(ownerID),
+                  let rootPath = options["data-root"], !rootPath.isEmpty,
+                  let uploadID = UUID(uuidString: raw[4]), !raw[5].isEmpty,
+                  raw.count == 6 || raw[6] == "--json" else { throw CLIError.invalidArguments }
+            let store = try VaultStore(root: URL(fileURLWithPath: rootPath, isDirectory: true), ownerID: ownerID)
+            let original = try await store.export(uploadID: uploadID, to: URL(fileURLWithPath: raw[5]))
+            if raw.count == 7 {
+                var output = try JSONEncoder().encode(original)
+                output.append(0x0A)
+                try FileHandle.standardOutput.write(contentsOf: output)
+            } else {
+                print("EXPORTED")
+            }
         case "export", "export-access":
             let jsonOutput = arguments.count == 4 && arguments[3] == "--json"
             guard arguments.count == 3 || jsonOutput else {
@@ -103,6 +135,64 @@ enum VaultReceiverCommand {
             try await verifier.authenticate(assertion)
         }
         try await runServer(pilot.app, port: configuration.port, fingerprint: pilot.fingerprint)
+    }
+
+    private static func parseOptions(_ arguments: [String]) throws -> [String: String] {
+        guard arguments.count.isMultiple(of: 2) else { throw CLIError.invalidArguments }
+        var result: [String: String] = [:]
+        for pair in stride(from: 0, to: arguments.count, by: 2) {
+            let key = arguments[pair]
+            guard key.hasPrefix("--"), key.count > 2,
+                  result[String(key.dropFirst(2))] == nil else { throw CLIError.invalidArguments }
+            result[String(key.dropFirst(2))] = arguments[pair + 1]
+        }
+        return result
+    }
+
+    private static func isLANOwnerID(_ value: String) -> Bool {
+        guard value.hasPrefix("lan-"), let uuid = UUID(uuidString: String(value.dropFirst(4))) else { return false }
+        return value == "lan-\(uuid.uuidString.lowercased())"
+    }
+
+    private static func readPrivateCapability(at path: String) throws -> String {
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw CLIError.invalidConfiguration }
+        defer { _ = close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(), (info.st_mode & 0o077) == 0,
+              info.st_size == 64 else { throw CLIError.invalidConfiguration }
+        var bytes = [UInt8](repeating: 0, count: 65)
+        let count = read(descriptor, &bytes, bytes.count)
+        guard count == 64, bytes.prefix(64).allSatisfy({
+            (48...57).contains($0) || (97...102).contains($0)
+        }) else { throw CLIError.invalidConfiguration }
+        return String(decoding: bytes.prefix(64), as: UTF8.self)
+    }
+
+    private static func runLANServer(_ app: Application, socketPath: String, fingerprint: String) async throws {
+        let previousMask = umask(0o177)
+        do {
+            try await app.server.start(address: .unixDomainSocket(path: socketPath))
+        } catch {
+            _ = umask(previousMask)
+            try? await app.asyncShutdown()
+            throw error
+        }
+        _ = umask(previousMask)
+        guard LANUnixSocketPath.isPrivateSocket(socketPath) else {
+            try? await app.asyncShutdown()
+            throw CLIError.invalidConfiguration
+        }
+        let startup = "PUBLIC_KEY_SHA256=\(fingerprint)\nLISTENING=unix:\(socketPath)\n"
+        FileHandle.standardOutput.write(Data(startup.utf8))
+        do {
+            try await app.server.onShutdown.get()
+        } catch {
+            try? await app.asyncShutdown()
+            throw error
+        }
+        try await app.asyncShutdown()
     }
 
     private static func runServer(_ app: Application, port: Int, fingerprint: String) async throws {

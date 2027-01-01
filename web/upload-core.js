@@ -263,7 +263,7 @@ export async function requestAccessApiJson(path, apiOrigin, options = {}) {
   return readApiJsonResponse(response);
 }
 
-async function readApiJsonResponse(response) {
+export async function readApiJsonResponse(response) {
   if (response.status !== 200) {
     throw new UploadClientError("HTTP_STATUS", response.status);
   }
