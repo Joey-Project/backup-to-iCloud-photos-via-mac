@@ -285,3 +285,123 @@ test('Chrome PWA backs up reselected edits and new files through the Mac receive
     assert.equal(restored.filter(bytes => bytes.equals(expected)).length, 1);
   }
 });
+
+test('Chrome resumes a partial upload after receiver restart and rejects a mismatched re-selection', {
+  skip: !(process.env.VAULT_RECEIVER_BIN && process.env.CHROME_BINARY) &&
+    'Set VAULT_RECEIVER_BIN and CHROME_BINARY to run browser acceptance.',
+  timeout: 90_000,
+}, async (t) => {
+  const vault = await createLocalVault(t);
+  const session = await vault.start();
+  const page = await launchChrome(t);
+  await page.navigate(vault.origin);
+  await eventually(() => page.evaluate('Boolean(document.querySelector("#mock-token"))'), 'the pairing form');
+  await eventually(() => page.evaluate('Boolean(navigator.serviceWorker.controller)'), 'the offline app shell');
+
+  async function connect() {
+    await page.evaluate(`
+      document.querySelector('#mock-token').value = ${JSON.stringify(vault.token)};
+      document.querySelector('#key-pin').value = ${JSON.stringify(session.fingerprint)};
+      document.querySelector('#mock-token').dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#key-pin').dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#connect').click();
+    `);
+    await eventually(() => page.evaluate(
+      'document.querySelector("#connection-status")?.dataset.connectionState === "connected"',
+    ), 'receiver connection');
+  }
+
+  const bytes = Buffer.alloc(4 * 1024 * 1024 + 11, 0x4a);
+  const wrongBytes = Buffer.alloc(bytes.length, 0x37);
+  const originalPath = join(vault.scratch, 'partial-original.bin');
+  const wrongPath = join(vault.scratch, 'same-size-wrong.bin');
+  await writeFile(originalPath, bytes);
+  await writeFile(wrongPath, wrongBytes);
+  await connect();
+
+  // Hold the second PUT in the page after the first chunk ACK is durable.
+  await page.evaluate(`(() => {
+    const nativeFetch = window.fetch.bind(window);
+    window.__heldSecondChunk = new Promise(resolve => { window.__releaseSecondChunk = resolve; });
+    window.fetch = async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes('/chunks/1')) {
+        window.__secondChunkIntercepted = true;
+        await window.__heldSecondChunk;
+      }
+      return nativeFetch(input, init);
+    };
+  })()`);
+  await page.selectFiles('#file-picker', [originalPath]);
+  const originalOrigin = vault.origin;
+  const firstChunkUpload = await eventually(async () => {
+    const status = await page.evaluate(`({
+      intercepted: window.__secondChunkIntercepted === true,
+      task: Array.from(document.querySelectorAll('[data-upload-state]'), item => ({
+        uploadId: item.dataset.uploadId, state: item.dataset.uploadState,
+      })).find(item => item.uploadId),
+    })`);
+    if (!status.intercepted || !status.task?.uploadId) return false;
+    const remote = await success(await vault.request(`/uploads/${status.task.uploadId}`));
+    return remote.received.includes(0) && status.task.uploadId;
+  }, 'the durable first chunk and held second chunk');
+  const uploadRoute = `/uploads/${firstChunkUpload}`;
+  assert.deepEqual((await success(await vault.request(uploadRoute))).received, [0]);
+
+  await vault.stop('SIGKILL');
+  const restarted = await vault.start({ port: new URL(originalOrigin).port });
+  assert.equal(vault.origin, originalOrigin, 'receiver restart must preserve the exact browser origin');
+  assert.equal(restarted.fingerprint, session.fingerprint);
+  assert.deepEqual((await success(await vault.request(uploadRoute))).received, [0]);
+
+  await page.navigate('about:blank');
+  await page.navigate(vault.origin);
+  await eventually(() => page.evaluate('Boolean(document.querySelector("#mock-token"))'), 'the reloaded pairing form');
+  await eventually(() => page.evaluate('Boolean(navigator.serviceWorker.controller)'), 'the reloaded offline app shell');
+  await eventually(() => page.evaluate(`Array.from(document.querySelectorAll('[data-upload-state]'))
+    .some(item => item.dataset.uploadId === ${JSON.stringify(firstChunkUpload)})`), 'the restored upload task');
+  await connect();
+  await eventually(() => page.evaluate(`Boolean(document.querySelector(
+    '[data-upload-id="${firstChunkUpload}"] [data-reselect-task]'))`), 'the source re-selection control');
+
+  await page.evaluate(`window.__chunkPuts = [];
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (init?.method === 'PUT' && url.includes('/chunks/')) window.__chunkPuts.push(url);
+      return nativeFetch(input, init);
+    };`);
+  const taskId = await page.evaluate(`document.querySelector('[data-upload-id="${firstChunkUpload}"]')?.dataset.taskId`);
+  assert.ok(taskId, 'the unfinished original task must retain its upload ID');
+  await page.evaluate(`document.querySelector('[data-task-id="${taskId}"] [data-reselect-task]').click()`);
+  await page.selectFiles('#file-picker', [wrongPath]);
+  await eventually(() => page.evaluate(
+    'document.querySelector("#selection-status").textContent.includes("did not match the selected task")',
+  ), 'the rejected same-size source');
+  assert.deepEqual(await page.evaluate('window.__chunkPuts'), []);
+  assert.equal(await page.evaluate(`document.querySelector('[data-task-id="${taskId}"]').dataset.uploadId`), firstChunkUpload);
+  assert.deepEqual((await success(await vault.request(uploadRoute))).received, [0]);
+
+  await page.evaluate(`document.querySelector('[data-task-id="${taskId}"] [data-reselect-task]').click()`);
+  await page.selectFiles('#file-picker', [originalPath]);
+  await eventually(() => page.evaluate(`Array.from(document.querySelectorAll('[data-upload-state]'))
+    .some(item => item.dataset.uploadId === ${JSON.stringify(firstChunkUpload)} && item.dataset.uploadState === 'verified')`),
+  'the resumed durable upload');
+  const sentChunks = await page.evaluate('window.__chunkPuts.map(url => Number(url.match(/chunks\\/(\\d+)$/)?.[1]))');
+  assert.deepEqual(sentChunks, [1], 'only the missing second chunk should be uploaded');
+  const durable = await success(await vault.request(uploadRoute));
+  assert.deepEqual(durable.received, [0, 1]);
+  assert.equal(durable.state, 'DURABLE');
+  const expected = { sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length };
+  const objectId = await verifyReceipt(durable, session, expected);
+
+  await vault.stop();
+  const recovered = await vault.exportWithManifest(firstChunkUpload, 'resumed-original.bin');
+  assert.deepEqual(recovered.manifest, {
+    uploadId: firstChunkUpload,
+    objectId,
+    sha256: expected.sha256,
+    size: bytes.length,
+  });
+  assert.deepEqual(await readFile(recovered.destination), bytes);
+});

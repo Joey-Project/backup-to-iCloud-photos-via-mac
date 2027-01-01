@@ -64,10 +64,14 @@ export async function createLocalVault(t) {
     });
   }
 
-  async function start() {
+  async function start({ port } = {}) {
     let output = '';
     origin = undefined;
-    receiver = spawn(binary, ['serve'], { ...options, stdio: ['ignore', 'pipe', 'ignore'] });
+    const childOptions = {
+      ...options,
+      env: { ...options.env, ...(port === undefined ? {} : { VAULT_PORT: String(port) }) },
+    };
+    receiver = spawn(binary, ['serve'], { ...childOptions, stdio: ['ignore', 'pipe', 'ignore'] });
     receiver.stdout.setEncoding('utf8').on('data', (chunk) => {
       output = (output + chunk).slice(-4096);
     });
