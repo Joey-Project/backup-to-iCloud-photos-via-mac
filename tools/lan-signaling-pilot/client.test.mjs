@@ -43,6 +43,44 @@ test("pairing accepts only a .local HTTP relay and a canonical 32-byte key", () 
   assert.throws(() => decodeBase64Url(key, 31));
 });
 
+test("a cached navigation releases the peer and tries again when the page is restored", async () => {
+  const document = new EventTargetStub();
+  document.visibilityState = "visible";
+  const window = new EventTargetStub();
+  let attempts = 0;
+  let closed = false;
+  window.open = () => { attempts += 1; return null; };
+  const keys = await derivePilotKeys(webcrypto.getRandomValues(new Uint8Array(32)), webcrypto);
+  const pilot = new SignalingPilot({
+    window,
+    document,
+    navigator: { onLine: true },
+    store: { async get() { return { origin: "http://mac-name.local:8443", ...keys }; } },
+  });
+  await pilot.initialize();
+  assert.equal(attempts, 1);
+
+  pilot.peer = { close() { closed = true; } };
+  pilot.probePassed = true;
+  pilot.setState("passed");
+  window.dispatch("pagehide", { persisted: true });
+  assert.equal(closed, true);
+  assert.equal(pilot.state, "recovering");
+  assert.equal(pilot.probePassed, false);
+  await pilot.startAutomatic("startup");
+  assert.equal(attempts, 1);
+
+  window.dispatch("pageshow", { persisted: true });
+  assert.equal(attempts, 2);
+  assert.equal(pilot.state, "needs-click");
+  window.dispatch("pageshow", { persisted: false });
+  assert.equal(attempts, 2);
+
+  window.dispatch("pagehide", { persisted: false });
+  window.dispatch("pageshow", { persisted: true });
+  assert.equal(attempts, 2, "permanent teardown removes the restore listener");
+});
+
 test("HKDF keys are nonextractable and AES-GCM envelopes bind type and exact info", async () => {
   const secret = webcrypto.getRandomValues(new Uint8Array(32));
   const clientKeys = await derivePilotKeys(secret, webcrypto);

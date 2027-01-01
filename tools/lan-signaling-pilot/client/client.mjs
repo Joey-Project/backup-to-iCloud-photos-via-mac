@@ -212,6 +212,7 @@ export class SignalingPilot {
     this.resumeAttemptAvailable = true;
     this.recoveryUsed = false;
     this.suppressForegroundRetry = false;
+    this.suspended = false;
     this.wasHidden = document.visibilityState === "hidden";
     this.wasOffline = navigator.onLine === false;
     this.state = "unpaired";
@@ -219,9 +220,18 @@ export class SignalingPilot {
     this.boundVisibility = () => this.handleVisibility();
     this.boundOnline = () => this.handleOnline();
     this.boundOffline = () => this.handleOffline();
+    this.boundPageHide = event => {
+      if (event.persisted) this.suspend();
+      else this.destroy();
+    };
+    this.boundPageShow = event => {
+      if (event.persisted) this.restore();
+    };
     document.addEventListener("visibilitychange", this.boundVisibility);
     window.addEventListener("online", this.boundOnline);
     window.addEventListener("offline", this.boundOffline);
+    window.addEventListener("pagehide", this.boundPageHide);
+    window.addEventListener("pageshow", this.boundPageShow);
   }
 
   setState(state) {
@@ -269,7 +279,7 @@ export class SignalingPilot {
   }
 
   startAutomatic(reason) {
-    if (!this.pairing || this.activeAttempt || this.peer) return this.activeAttempt ?? Promise.resolve();
+    if (this.suspended || !this.pairing || this.activeAttempt || this.peer) return this.activeAttempt ?? Promise.resolve();
     if (reason === "resume") {
       if (!this.resumeAttemptAvailable) return Promise.resolve();
       this.resumeAttemptAvailable = false;
@@ -492,7 +502,7 @@ export class SignalingPilot {
   }
 
   queueResume(reason) {
-    if (!this.pairing || this.peer || this.activeAttempt || this.resumeTimer) return;
+    if (this.suspended || !this.pairing || this.peer || this.activeAttempt || this.resumeTimer) return;
     this.resumeTimer = setTimeout(() => {
       this.resumeTimer = null;
       if (reason === "foreground" && this.suppressForegroundRetry) return;
@@ -515,20 +525,32 @@ export class SignalingPilot {
     this.activeAttempt = null;
   }
 
+  suspend() {
+    this.suspended = true;
+    void this.stopConnection();
+    this.probePassed = false;
+    if (this.pairing) this.setState("recovering");
+  }
+
+  restore() {
+    if (!this.suspended) return;
+    this.suspended = false;
+    this.wasHidden = this.document.visibilityState === "hidden";
+    this.wasOffline = this.navigator.onLine === false;
+    this.resumeAttemptAvailable = true;
+    this.recoveryUsed = false;
+    this.suppressForegroundRetry = false;
+    if (this.pairing) this.startAutomatic("startup");
+  }
+
   destroy() {
+    this.suspended = true;
     this.document.removeEventListener("visibilitychange", this.boundVisibility);
     this.window.removeEventListener("online", this.boundOnline);
     this.window.removeEventListener("offline", this.boundOffline);
-    if (this.resumeTimer) clearTimeout(this.resumeTimer);
-    this.resumeTimer = null;
-    this.clearDisconnectGrace();
-    this.generation += 1;
-    if (this.attemptContext) {
-      this.attemptContext.controller.abort();
-      if (!this.attemptContext.helper.closed) this.attemptContext.helper.close();
-      this.attemptContext = null;
-    }
-    if (this.peer) this.disposePeer(this.peer);
+    this.window.removeEventListener("pagehide", this.boundPageHide);
+    this.window.removeEventListener("pageshow", this.boundPageShow);
+    void this.stopConnection();
   }
 }
 
@@ -616,7 +638,6 @@ async function boot() {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
   }
   await pilot.initialize();
-  window.addEventListener("pagehide", () => pilot.destroy(), { once: true });
 }
 
 if (typeof document !== "undefined" && typeof window !== "undefined") void boot();
