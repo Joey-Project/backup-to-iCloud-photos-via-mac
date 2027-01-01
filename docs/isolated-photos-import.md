@@ -77,6 +77,69 @@ Photos read/write access is already authorized for the app.
    journal blocks repeats across probe launches. Preserve the journal and test
    evidence while the outcome is unresolved.
 
+## Run the signed probe from a terminal
+
+Use the same signed app bundle and recovered fixture prepared above. The
+executable inside the bundle reads the fixture from standard input and emits
+one JSON result per invocation. The verify command can run in the build
+account and exercises byte validation without accessing Photos.
+
+```bash
+probe="$probe_bundle/Contents/MacOS/PhotoImportProbe"
+"$probe" --verify-fixture < "$recovered_png"
+```
+
+For a real import, sign in to the explicitly authorized `photovault-test`
+account. Use its dedicated System Photo Library, empty before the first test,
+with iCloud Photos off. From the test desktop, explicitly authorize the same
+signed app for add-only access. A CLI import requires that grant and uses the
+test account's library. Rebuilding with a different signing identity may
+require a new grant. [Apple's signing guide][signing]
+
+```bash
+authorize_log="$(mktemp)"
+open -n -W --stdout "$authorize_log" "$probe_bundle" --args --authorize-photos
+cat "$authorize_log"
+```
+
+Continue when the JSON result reports `AUTHORIZED`.
+
+Mint a UUID for the test and keep it with the evidence. Invoke the import
+from the test account's terminal.
+
+```bash
+run_id="$(uuidgen)"
+"$probe" --import-fixture "$run_id" < "$recovered_png"
+```
+
+Reuse that UUID to query the outcome through an idempotent retry. A completed
+UUID reports `IMPORTED` without inserting another asset. An unresolved import
+blocks further submissions and needs reconciliation in the isolated Photos
+app. Assign a fresh UUID only for a deliberate new test. Export the new
+asset's unmodified original from Photos and compare bytes as above.
+
+The CLI exits with 0 for a successful result, 64 for invalid arguments, 65
+for a fixture mismatch, 74 for an input or output error, 75 for an unresolved
+or unavailable import, and 77 for an account or permission gate.
+
+For a recurring job, invoke this same command from the test account's
+user-level launchd session and capture its JSON result before marking the
+job complete. Confirm this path while the test account remains logged in and
+the administrator's session owns the physical desktop. A shell user switch
+changes the Unix identity. The graphical login and the app's Photos grant
+are separate prerequisites. [Apple's LaunchAgent documentation][launch-agent]
+
+An administrator can also test a direct launch as the test user with its
+existing login session and grant. If configuring passwordless sudo for
+repeated launches, pin the absolute executable path, digest and arguments
+in `visudo`, with the test account as the only run-as user. Recheck the
+digest after every replacement. [sudoers command matching][sudoers]
+
+```bash
+shasum -a 256 "$probe"
+sudo -n -H -u photovault-test -- "$probe" --verify-fixture < "$recovered_png"
+```
+
 ## Test the probe's file and journal checks
 
 The hostless tests verify the pinned input and journal without launching Photos
@@ -89,7 +152,17 @@ xcodebuild test -project apple/iCloudPhotosBackup.xcodeproj \
   CODE_SIGNING_ALLOWED=NO
 ```
 
+From the build account, run the signed command-line smoke tests with
+`probe` pointing to the built app's executable.
+
+```bash
+PHOTO_IMPORT_PROBE_BIN="$probe" node --test test/photo-import-probe.node-test.mjs
+```
+
 [accounts]: https://support.apple.com/en-gb/guide/mac-help/mchl3e281fc9/mac
 [entitlement]: https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.personal-information.photos-library
 [library]: https://support.apple.com/en-gb/104946
+[launch-agent]: https://developer.apple.com/documentation/xpc
 [privacy]: https://developer.apple.com/documentation/photokit/delivering-an-enhanced-privacy-experience-in-your-photos-app
+[signing]: https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements
+[sudoers]: https://manpages.debian.org/testing/sudo/sudoers.5.en.html

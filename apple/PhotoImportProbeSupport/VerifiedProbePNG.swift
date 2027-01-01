@@ -51,11 +51,16 @@ public enum VerifiedProbePNG {
             result.append(contentsOf: buffer.prefix(count))
         }
 
-        guard result.count == expectedByteCount,
-              digest(result) == expectedSHA256 else {
+        return try validate(result)
+    }
+
+    /// Returns the bytes only when they match the pinned synthetic fixture.
+    public static func validate(_ data: Data) throws -> Data {
+        guard data.count == expectedByteCount,
+              digest(data) == expectedSHA256 else {
             throw ProbeSupportError.invalidFixture
         }
-        return result
+        return data
     }
 }
 

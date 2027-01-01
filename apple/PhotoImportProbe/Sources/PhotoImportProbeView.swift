@@ -1,4 +1,3 @@
-import Photos
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -116,22 +115,22 @@ struct PhotoImportProbeView: View {
         isImporting = true
         defer { isImporting = false }
 
-        guard !hasReadWriteAuthorization else {
+        guard !ProbePhotoLibrary.hasReadWriteAuthorization else {
             isTerminal = true
             statusMessage = "This app already has Photos read/write access. The probe is blocked."
             return
         }
 
-        var addOnlyStatus = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        var addOnlyStatus = ProbePhotoLibrary.addOnlyAuthorizationStatus()
         if addOnlyStatus == .notDetermined {
-            addOnlyStatus = await requestAddOnlyAuthorization()
+            addOnlyStatus = await ProbePhotoLibrary.requestAddOnlyAuthorization()
         }
         guard addOnlyStatus == .authorized else {
             statusMessage = "Photos add-only access is unavailable or was not granted."
             return
         }
 
-        guard !hasReadWriteAuthorization else {
+        guard !ProbePhotoLibrary.hasReadWriteAuthorization else {
             isTerminal = true
             statusMessage = "Photos read/write access is now granted. The probe is blocked."
             return
@@ -166,7 +165,10 @@ struct PhotoImportProbeView: View {
             return
         }
 
-        let succeeded = await submitToPhotoLibrary(photoData)
+        let succeeded = await ProbePhotoLibrary.importVerifiedPNG(
+            photoData,
+            originalFilename: "Photo-Vault-Import-Probe.png"
+        )
         guard succeeded else {
             isTerminal = true
             statusMessage = "Import completion is unresolved. Reconcile the journal and Photos before any repeat."
@@ -183,11 +185,6 @@ struct PhotoImportProbeView: View {
         }
     }
 
-    private var hasReadWriteAuthorization: Bool {
-        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        return status == .authorized || status == .limited
-    }
-
     private func journalDirectory() throws -> URL {
         try FileManager.default.url(
             for: .applicationSupportDirectory,
@@ -196,26 +193,5 @@ struct PhotoImportProbeView: View {
             create: true
         )
         .appendingPathComponent("PhotoImportProbeImportJournal", isDirectory: true)
-    }
-
-    private func requestAddOnlyAuthorization() async -> PHAuthorizationStatus {
-        await withCheckedContinuation { continuation in
-            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-                continuation.resume(returning: status)
-            }
-        }
-    }
-
-    private func submitToPhotoLibrary(_ photoData: Data) async -> Bool {
-        await withCheckedContinuation { continuation in
-            PHPhotoLibrary.shared().performChanges({
-                let request = PHAssetCreationRequest.forAsset()
-                let options = PHAssetResourceCreationOptions()
-                options.originalFilename = "Photo-Vault-Import-Probe.png"
-                request.addResource(with: .photo, data: photoData, options: options)
-            }) { succeeded, _ in
-                continuation.resume(returning: succeeded)
-            }
-        }
     }
 }
