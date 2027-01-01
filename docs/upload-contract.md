@@ -2,9 +2,9 @@
 
 ## Scope and acceptance
 
-The first checkpoint covers foreground PWA selection or explicit re-selection, incremental uploads, and recovery of verified original bytes on the Mac. Manual directory re-selection can use the browser's directory input where available. The phase also calls for an add-only import check in an isolated macOS Photos library using synthetic media. iCloud.com retrieval, application-layer encryption, and live Cloudflare are deferred.
+The first checkpoint covers foreground PWA selection or explicit re-selection, incremental uploads, and recovery of verified original bytes on the Mac. Manual directory re-selection can use the browser's directory input where available. The phase also calls for an add-only import check in an isolated macOS Photos library using synthetic media. The [verification record](poc-results.md) tracks the separate iCloud.com readback and live Cloudflare checks. Application-layer encryption is deferred.
 
-The local transport is a development-only, same-origin HTTP service bound to `127.0.0.1`. It uses a runtime-generated mock bearer credential representing the single local account `local-fixture`. The receiver defaults to an OS-assigned port. Use the URL printed by that process in a fresh isolated browser profile before entering credentials. A profile may already contain a service worker for a reused origin. Reuse a port only within that isolated test profile when testing restart. The server accepts only its bound loopback Host and exact Origin when present, exposes no CORS grants, and rejects reverse proxy or Cloudflare identity headers. Every API request authenticates, including status and the session descriptor. The browser holds the bearer in memory only. Production transport will have a separately reviewed contract and configuration. This local API has no media download, delete, update, or arbitrary-path route.
+The local transport is a development-only, same-origin HTTP service bound to `127.0.0.1`. It uses a runtime-generated mock bearer credential representing the single local account `local-fixture`. The receiver defaults to an OS-assigned port. Use the URL printed by that process in a fresh isolated browser profile before entering credentials. A profile may already contain a service worker for a reused origin. Reuse a port only within that isolated test profile when testing restart. The server accepts only its bound loopback Host and exact Origin when present, exposes no CORS grants, and rejects reverse proxy or Cloudflare identity headers. Every API request authenticates, including status and the session descriptor. The browser holds the bearer in memory only. This local API has no media download, delete, update, or arbitrary-path route.
 
 The browser scans only files the user selects. SHA-256 and length identify the selected bytes. Names and file timestamps are display hints. A repeat with unchanged bytes reuses the same healthy object, while changed bytes become a new immutable object. Keep individual committed upload records for separate observations. A reselected file must match an unfinished upload's full digest and size before sending missing chunks. Browser storage retains pending task metadata only. A missing file, wait for credentials, or failed transfer remains visible. Clearing browser site data can clear its local queue. It never removes Mac objects or implies the source is fully backed up.
 
@@ -27,6 +27,18 @@ Error responses are JSON with a stable `{error}` code. Use `401` for missing or 
 ## Receipt format
 
 `receipt` is `{payload, signature}`. Both fields use unpadded base64url. `payload` decodes to the exact UTF-8 JSON bytes signed by the Mac. Its fields are `{v, ownerId, uploadId, objectId, sha256, size, state}`, with `v: 1` and `state: "DURABLE"`. `signature` is the 64-byte raw P-256 ECDSA signature over those bytes with SHA-256. Verify the original bytes before interpreting the payload. Check version, owner, upload ID, digest, length, and state against the expected task and the pinned signing key. Persist the signed receipt with the upload so retry returns the same proof. A valid signature represents the receiver's durable commit, while subsequent on-disk integrity is checked independently.
+
+## Cloudflare Access pilot transport
+
+The [Access pilot](cloudflare-access-pilot.md) uses a separate loopback listener
+mode and the `/api/access-v1` routes with the same upload payloads and receipts.
+The edge handles CORS preflight. Actual API requests require the configured
+public Host, exact Pages Origin, `X-Vault-Pilot: 1`, and a verified Access
+application JWT for the configured human subject. `GET /access/login` requires
+that JWT and redirects only to the configured Pages origin. Only the pilot's
+475-byte synthetic PNG can be accepted. The pilot uses its own subject-bound
+vault and receipt owner ID. Keep personal media on the local workflow until
+the reviewed encrypted transport is available.
 
 ## Persistence and Photos
 

@@ -69,12 +69,17 @@ public actor VaultStore {
     private let database: SQLiteDatabase
     private let signingKey: P256.Signing.PrivateKey
     private let faultInjector: StorageFaultInjector?
+    private let ownerID: String
 
     public init(root: URL) throws {
         try self.init(root: root, faultInjector: nil)
     }
 
-    init(root: URL, faultInjector: StorageFaultInjector?) throws {
+    public init(root: URL, ownerID: String) throws {
+        try self.init(root: root, faultInjector: nil, ownerID: ownerID)
+    }
+
+    init(root: URL, faultInjector: StorageFaultInjector?, ownerID: String = localOwnerID) throws {
         guard root.isFileURL else {
             throw StorageError.invalidInput
         }
@@ -104,13 +109,14 @@ public actor VaultStore {
             self.database = database
             self.signingKey = signingKey
             self.faultInjector = faultInjector
+            self.ownerID = ownerID
         } catch {
             throw mapStorageError(error)
         }
     }
 
     public func session() -> SessionResponse {
-        SessionResponse(ownerId: localOwnerID, publicKey: base64URL(signingKey.publicKey.x963Representation))
+        SessionResponse(ownerId: ownerID, publicKey: base64URL(signingKey.publicKey.x963Representation))
     }
 
     public func create(requestId: UUID, sha256: String, size: Int) throws -> UploadStatus {
@@ -626,7 +632,7 @@ public actor VaultStore {
     private func makeReceipt(uploadID: UUID, objectID: UUID, sha256: String, size: Int) throws -> DurableReceipt {
         let payload = ReceiptPayload(
             v: 1,
-            ownerId: localOwnerID,
+            ownerId: ownerID,
             uploadId: uploadID,
             objectId: objectID,
             sha256: sha256,

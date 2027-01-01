@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv } from "vite";
+import { parseAccessConfiguration } from "./access-config.js";
 
 const webRoot = dirname(fileURLToPath(import.meta.url));
 const serviceWorkerTemplate = readFileSync(resolve(webRoot, "service-worker.js"), "utf8");
@@ -69,12 +70,23 @@ function precacheBuiltApplication() {
   };
 }
 
-export default defineConfig({
-  base: "./",
-  publicDir: "public",
-  plugins: [precacheBuiltApplication()],
-  build: {
-    outDir: "dist",
-    emptyOutDir: true,
-  },
+export default defineConfig(({ mode }) => {
+  const environment = loadEnv(mode, webRoot, "VITE_");
+  const accessConfiguration = parseAccessConfiguration(
+    environment.VITE_VAULT_ACCESS_API_ORIGIN,
+    environment.VITE_VAULT_ACCESS_WEB_ORIGIN,
+  );
+
+  return {
+    base: "./",
+    publicDir: "public",
+    define: {
+      __VAULT_ACCESS_CONFIG__: JSON.stringify(accessConfiguration),
+    },
+    plugins: [precacheBuiltApplication()],
+    build: {
+      outDir: "dist",
+      emptyOutDir: true,
+    },
+  };
 });
