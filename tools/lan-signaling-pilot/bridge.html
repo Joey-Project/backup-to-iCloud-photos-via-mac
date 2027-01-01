@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home Photo Vault · LAN connection</title>
+<h1>Connect to your Mac</h1>
+<p id="status" role="status">Waiting for the pilot app.</p>
+<button id="close" type="button">Close connection window</button>
+<script>
+  const appOrigin = '__APP_ORIGIN__';
+  const appWindow = window.opener;
+  const status = document.querySelector('#status');
+  document.querySelector('#close').addEventListener('click', () => window.close());
+
+  if (!appWindow) {
+    status.textContent = 'Open this window from the Home Photo Vault pilot.';
+  } else {
+    start().catch(() => {
+      status.textContent = 'Could not reach the Mac signaling pilot.';
+      appWindow.postMessage({ kind: 'answer', error: true }, appOrigin);
+    });
+  }
+
+  async function request(path, options) {
+    const response = await fetch(path, {
+      ...options,
+      cache: 'no-store',
+      credentials: 'omit',
+      redirect: 'error',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) throw new Error('Signaling request failed');
+    return response.json();
+  }
+
+  async function start() {
+    const { challenge } = await request('/challenge');
+    async function onOffer(event) {
+      if (event.source !== appWindow || event.origin !== appOrigin || event.data?.kind !== 'offer') return;
+      window.removeEventListener('message', onOffer);
+      try {
+        const { iv, ciphertext } = event.data.envelope;
+        if (typeof iv !== 'string' || typeof ciphertext !== 'string' || iv.length !== 16 || ciphertext.length > 48_000) {
+          throw new Error('Invalid signaling packet');
+        }
+        const envelope = await request('/offer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ iv, ciphertext }),
+        });
+        appWindow.postMessage({ kind: 'answer', envelope }, appOrigin);
+        status.textContent = 'Signaling complete. Return to the pilot app.';
+      } catch {
+        appWindow.postMessage({ kind: 'answer', error: true }, appOrigin);
+        status.textContent = 'Signaling failed. Return to the pilot app to retry.';
+      }
+      window.close();
+    }
+
+    window.addEventListener('message', onOffer);
+    appWindow.postMessage({ kind: 'ready', challenge }, appOrigin);
+  }
+</script>

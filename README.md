@@ -82,6 +82,9 @@ to validate a recovered synthetic original in a dedicated macOS test account.
 The [Cloudflare Access pilot](docs/cloudflare-access-pilot.md) describes the
 separate synthetic upload deployment and how to move its receiver or Tunnel.
 
+The [LAN-first backup design](docs/lan-signaling.md) describes the separate
+WebRTC signaling pilot and its offline iPhone acceptance criteria.
+
 ### Android
 
 Use JDK 17 and install Android SDK Platform 37 with Android Studio's SDK Manager.
