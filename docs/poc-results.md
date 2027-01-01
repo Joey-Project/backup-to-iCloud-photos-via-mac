@@ -14,6 +14,16 @@ mini (`Macmini9,1`) on macOS 27.2.1 with Swift 6.4.2, Node.js 25.8.2, and Chrome
 | Android Chrome on a physical phone | NOT RUN | The local automated browser run uses desktop Chrome. |
 | Photos probe build and support tests | PASS | Xcode 27.2 built and ad hoc signed the macOS 14+ probe with Hardened Runtime. Signature inspection showed App Sandbox, read-only user-selected files, and the macOS Photos Library entitlement. The generated Info.plist included the add-only Photos usage description. Five hostless tests passed for the pinned PNG, concurrent reservation, journal reload, and corrupt or inconsistent records. The existing iOS Simulator and macOS app targets also built. |
 | Signed Photos CLI | PASS | The signed executable validated the pinned PNG through standard input, rejected changed, short and oversized data, and rejected Photos commands from the build account even with the test username in the environment. Ten hostless tests passed, including repeat UUIDs, a later trial after success, and unresolved attempts that block both GUI and CLI imports. |
-| Isolated Photos library | NOT RUN | The [local acceptance procedure](isolated-photos-import.md) requires a dedicated macOS test account, an empty System Photo Library, and an operator-run add-only import. |
-| iCloud.com original read-back | NOT RUN | Deferred to the cloud verification step. |
+| Isolated Photos library | PASS | The signed probe received add-only authorization in a dedicated macOS test account with an empty System Photo Library. It reported `IMPORTED` from the background while the primary user remained in the physical foreground. Repeating the same run ID returned the same result. The operator observed one photo and exported its unmodified original. |
+| iCloud.com original read-back | PASS | After enabling iCloud Photos with a dedicated Apple Account, the operator confirmed that the synthetic photo appeared on iCloud.com and downloaded its unmodified original. The download matched the Mac receiver's recovered file and the checked-in PNG byte for byte. |
 | Live Cloudflare | NOT RUN | This checkpoint uses a loopback mock identity. |
+
+The Photos acceptance followed the [isolated import procedure](isolated-photos-import.md)
+on macOS 27.2.1 (26B131). The signed probe was built at
+`d7c9a9003b178e81ba22768c7fd719997be89c2d`, whose source tree matches merged commit
+`5bab4c7637daa4101c2dbaa29023d7cc1749d233`. The checked-in PNG, the Mac receiver
+export, the Photos unmodified original, and the iCloud.com download were each
+475 bytes with SHA-256
+`d5a71e8d89040b8861be4ccb7e224beaafbc691a8b0920176a39018dd471d70f`.
+The cloud result applies to this single synthetic file and the iCloud.com
+unmodified-original download path.
