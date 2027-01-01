@@ -15,7 +15,7 @@ Run these commands from the repository root. Each client has its own toolchain.
 
 ### Local PWA and Mac receiver
 
-Use Node.js, npm, and the macOS Swift toolchain. Build the PWA and local receiver
+Use Node.js, npm, and Swift 6.2 or later on macOS. Build the PWA and local receiver
 from the root of the checkout.
 
 ```bash
@@ -78,6 +78,9 @@ unencrypted application payload are for synthetic loopback testing. See the
 
 Follow the [isolated Photos import procedure](docs/isolated-photos-import.md)
 to validate a recovered synthetic original in a dedicated macOS test account.
+
+The [Cloudflare Access pilot](docs/cloudflare-access-pilot.md) describes the
+separate synthetic upload deployment and how to move its receiver or Tunnel.
 
 ### Android
 

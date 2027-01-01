@@ -104,7 +104,10 @@ test("API requests stay on the same origin and bypass browser caches", async () 
   assert.equal(capturedInit.cache, "no-store");
   assert.equal(capturedInit.credentials, "omit");
   assert.equal(capturedInit.mode, "same-origin");
+  assert.equal(capturedInit.redirect, "error");
+  assert.equal(capturedInit.referrerPolicy, "no-referrer");
   assert.equal(capturedInit.headers.get("authorization"), "Bearer synthetic-token");
+  assert.equal(capturedInit.headers.get("x-vault-pilot"), null);
 });
 
 test("API paths outside the versioned local route are rejected before fetch", async () => {

@@ -9,6 +9,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/vapor/vapor.git", exact: "4.122.2"),
+        .package(url: "https://github.com/vapor/jwt-kit.git", exact: "5.9.2"),
     ],
     targets: [
         .systemLibrary(name: "CSQLite", path: "Sources/CSQLite"),
@@ -18,6 +19,7 @@ let package = Package(
             dependencies: [
                 "VaultStorage",
                 .product(name: "Vapor", package: "vapor"),
+                .product(name: "JWTKit", package: "jwt-kit"),
             ],
             path: "Sources/VaultReceiver"
         ),
@@ -27,6 +29,7 @@ let package = Package(
                 "VaultReceiver",
                 "VaultStorage",
                 .product(name: "XCTVapor", package: "vapor"),
+                .product(name: "JWTKit", package: "jwt-kit"),
             ],
             path: "Tests/VaultReceiverTests"
         ),

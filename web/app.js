@@ -6,34 +6,58 @@ import {
   fingerprintPublicKey,
   getNextUploadAction,
   hashFile,
+  isAccessOwnerId,
   isDigest,
   isUuid,
+  requestAccessApiJson,
   requestApiJson,
   validateFileSize,
   validateSession,
   validateUploadStatus,
   verifyReceipt,
 } from "./upload-core.js";
+import pilotFixtureDataUrl from "../test/fixtures/photo-import-probe.png?inline";
+import {
+  accessApiPathFromLocalPath,
+  accessLoginUrl,
+  accessQueueDatabaseName,
+  getTransportMode,
+  isAllowedTaskForTransport,
+  isPilotFixtureManifest,
+  PILOT_FIXTURE_SHA256,
+  PILOT_FIXTURE_SIZE,
+} from "./access-config.js";
 
 const pairingForm = document.querySelector("#pairing-form");
 const tokenInput = document.querySelector("#mock-token");
+const tokenLabel = document.querySelector("#local-token-label");
 const pinInput = document.querySelector("#key-pin");
 const connectButton = document.querySelector("#connect");
+const accessLoginLink = document.querySelector("#access-login");
+const pairingHelp = document.querySelector("#pairing-help");
 const connectionStatus = document.querySelector("#connection-status");
 const filePicker = document.querySelector("#file-picker");
 const directoryPicker = document.querySelector("#directory-picker");
 const scanDirectoryButton = document.querySelector("#scan-directory");
+const localSelectionActions = document.querySelector("#local-selection-actions");
+const directoryHelp = document.querySelector("#directory-help");
+const pilotFixtureButton = document.querySelector("#pilot-fixture-upload");
+const selectionTitle = document.querySelector("#selection-title");
+const selectionHelp = document.querySelector("#selection-help");
 const selectionStatus = document.querySelector("#selection-status");
 const queueElement = document.querySelector("#upload-queue");
 const queueCount = document.querySelector("#queue-count");
 const emptyQueue = document.querySelector("#empty-queue");
 const offlineStatus = document.querySelector("#offline-status");
 
+const accessConfiguration = __VAULT_ACCESS_CONFIG__;
+const transportMode = getTransportMode(accessConfiguration, window.location.origin);
 const tasks = [];
 const filesByTask = new Map();
 let taskStore = null;
 let authToken = null;
 let sessionContext = null;
+let pilotFixtureBlob = null;
 let queueRunning = false;
 let queueRequested = false;
 let requestedReselectTaskId = null;
@@ -52,12 +76,12 @@ const STATES = new Set([
 ]);
 
 class TaskStore {
-  static open() {
+  static open(databaseName = "home-photo-vault-upload-queue") {
     if (!globalThis.indexedDB) {
       return Promise.reject(new Error("IndexedDB is unavailable."));
     }
     return new Promise((resolve, reject) => {
-      const request = indexedDB.open("home-photo-vault-upload-queue", 1);
+      const request = indexedDB.open(databaseName, 1);
       request.onupgradeneeded = () => {
         if (!request.result.objectStoreNames.contains("tasks")) {
           request.result.createObjectStore("tasks", { keyPath: "taskId" });
@@ -119,11 +143,22 @@ function isStoredTask(value) {
 }
 
 async function initialize() {
+  configureTransportUi();
+  if (transportMode === "unavailable") {
+    renderQueue();
+    initializeOfflineShell();
+    return;
+  }
+
   try {
-    taskStore = await TaskStore.open();
+    const databaseName = transportMode === "access"
+      ? accessQueueDatabaseName(accessConfiguration.apiOrigin)
+      : "home-photo-vault-upload-queue";
+    taskStore = await TaskStore.open(databaseName);
     const savedTasks = await taskStore.list();
     for (const savedTask of savedTasks) {
       if (!isStoredTask(savedTask)) continue;
+      if (transportMode === "access" && !isPilotFixtureManifest(savedTask.sha256, savedTask.size)) continue;
       const task = { ...savedTask, received: [...savedTask.received] };
       task.recheckRequired = task.state === "verified";
       if (task.recheckRequired) task.state = "waiting-credentials";
@@ -143,14 +178,60 @@ async function initialize() {
     filePicker.disabled = true;
     directoryPicker.disabled = true;
     scanDirectoryButton.disabled = true;
+    pilotFixtureButton.disabled = true;
     selectionStatus.textContent = "The local task queue is unavailable; no files can be queued.";
   }
 
+  pilotFixtureButton.disabled = transportMode !== "access" || !taskStore;
   initializeOfflineShell();
   configureDirectoryPicker();
 }
 
+function configureTransportUi() {
+  const accessMode = transportMode === "access";
+  const localMode = transportMode === "local";
+  tokenLabel.hidden = accessMode || !localMode;
+  tokenInput.hidden = accessMode || !localMode;
+  tokenInput.disabled = !localMode;
+  tokenInput.required = localMode;
+  accessLoginLink.hidden = !accessMode;
+  if (accessMode) {
+    accessLoginLink.href = accessLoginUrl(accessConfiguration.apiOrigin);
+    pairingHelp.textContent = "Sign in through the Mac receiver, then enter the operator-provided SHA-256 fingerprint for its signing key. The session cookie and pin are not saved by this app.";
+    tokenLabel.remove();
+    tokenInput.remove();
+    localSelectionActions.remove();
+    directoryHelp.remove();
+    selectionTitle.textContent = "Send the synthetic pilot fixture";
+    selectionHelp.textContent = "Access mode can only send the bundled 475-byte synthetic photo probe. Personal file and folder selection are unavailable in this build.";
+    pilotFixtureButton.hidden = false;
+    pilotFixtureButton.disabled = true;
+  } else if (localMode) {
+    pairingHelp.textContent = "Enter the temporary local token and the operator-provided SHA-256 fingerprint for the Mac signing key. Neither value is saved.";
+    localSelectionActions.hidden = false;
+    directoryHelp.hidden = false;
+    selectionTitle.textContent = "Choose files or scan a folder";
+    selectionHelp.textContent = "Files are read in bounded slices. After a reload, select the same files again to resume; the app checks each full digest and size before sending missing chunks.";
+    pilotFixtureButton.hidden = true;
+    pilotFixtureButton.disabled = true;
+  } else {
+    pairingHelp.textContent = "This app is available at the configured Access web origin or on canonical http://127.0.0.1 for local use.";
+    localSelectionActions.hidden = true;
+    directoryHelp.hidden = true;
+    pilotFixtureButton.hidden = true;
+    pilotFixtureButton.disabled = true;
+    pairingForm.querySelectorAll("input, button").forEach((element) => {
+      element.disabled = true;
+    });
+    setConnectionStatus("error", "This build cannot connect from this origin. Open the configured Access web origin or use http://127.0.0.1 for local development.");
+  }
+}
+
 function configureDirectoryPicker() {
+  if (transportMode !== "local") {
+    scanDirectoryButton.disabled = true;
+    return;
+  }
   const supported = "webkitdirectory" in directoryPicker;
   scanDirectoryButton.disabled = !supported || !taskStore;
   if (!supported) {
@@ -195,6 +276,9 @@ function setConnectionStatus(state, message, expectedPin = null) {
 
 function friendlyError(error) {
   if (error instanceof UploadClientError) {
+    if (transportMode === "access" && (error.status === 401 || error.code === "NETWORK_ERROR")) {
+      return "The Access session expired or the browser could not reach the receiver. Use Sign in to receiver, then reconnect.";
+    }
     if (error.status === 401) return "The token was rejected. Enter the current local token and reconnect.";
     if (error.status === 403) return "The receiver rejected this browser origin.";
     if (error.status === 404) return "The receiver could not find this upload task.";
@@ -216,7 +300,8 @@ function friendlyError(error) {
 
 pairingForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const token = tokenInput.value.trim();
+  const accessMode = transportMode === "access";
+  const token = accessMode ? null : tokenInput.value.trim();
   const pin = pinInput.value.trim().toLowerCase();
   tokenInput.value = "";
   authToken = null;
@@ -225,17 +310,19 @@ pairingForm.addEventListener("submit", async (event) => {
     setConnectionStatus("error", "Enter a 64-character hexadecimal SHA-256 fingerprint.");
     return;
   }
-  if (token.length === 0) {
+  if (!accessMode && token.length === 0) {
     setConnectionStatus("error", "Enter the temporary local token.");
     return;
   }
 
   connectButton.disabled = true;
-  setConnectionStatus("connecting", "Checking the local receiver and signing-key fingerprint.");
+  setConnectionStatus("connecting", accessMode
+    ? "Checking the receiver Access session and signing-key fingerprint."
+    : "Checking the local receiver and signing-key fingerprint.");
   renderQueue();
   try {
     const sessionResponse = await apiJson("/api/local-v1/session", token);
-    const session = validateSession(sessionResponse);
+    const session = validateSession(sessionResponse, accessMode ? isAccessOwnerId : undefined);
     const fingerprint = await fingerprintPublicKey(session.rawPublicKey);
     if (fingerprint !== pin) {
       setConnectionStatus(
@@ -254,7 +341,9 @@ pairingForm.addEventListener("submit", async (event) => {
     );
     authToken = token;
     sessionContext = { ownerId: session.ownerId, signingKey };
-    setConnectionStatus("connected", "Connected. The receiver signing key matches the operator pin.", fingerprint);
+    setConnectionStatus("connected", accessMode
+      ? "Connected through Cloudflare Access. The receiver signing key matches the operator pin."
+      : "Connected. The receiver signing key matches the operator pin.", fingerprint);
     renderQueue();
     await drainQueue();
   } catch (error) {
@@ -266,6 +355,59 @@ pairingForm.addEventListener("submit", async (event) => {
     connectButton.disabled = false;
   }
 });
+
+pilotFixtureButton.addEventListener("click", () => {
+  void handlePilotFixture();
+});
+
+async function handlePilotFixture() {
+  if (transportMode !== "access" || !taskStore) return;
+  pilotFixtureButton.disabled = true;
+  selectionStatus.textContent = "Checking the bundled synthetic pilot fixture before queueing it.";
+  try {
+    const fixture = await getPilotFixtureBlob();
+    let task = tasks.find((candidate) =>
+      isPilotFixtureManifest(candidate.sha256, candidate.size) &&
+      !["verified", "failed-integrity"].includes(candidate.state));
+    if (!task) {
+      task = createTask(PILOT_FIXTURE_SHA256, PILOT_FIXTURE_SIZE);
+      tasks.push(task);
+      await taskStore.save(task);
+    }
+    task.displayName = "Cloudflare Access pilot fixture";
+    task.recheckRequired = false;
+    task.progress = receivedProgress(task);
+    filesByTask.set(task.taskId, fixture);
+    await saveTaskState(task, isConnected() ? "ready" : "waiting-credentials");
+    selectionStatus.textContent = "Synthetic pilot fixture queued. Only the bundled 475-byte probe can be sent in Access mode.";
+    if (isConnected()) await drainQueue();
+  } catch (error) {
+    selectionStatus.textContent = friendlyError(error);
+  } finally {
+    pilotFixtureButton.disabled = false;
+  }
+}
+
+async function getPilotFixtureBlob() {
+  if (pilotFixtureBlob) return pilotFixtureBlob;
+  const prefix = "data:image/png;base64,";
+  if (typeof pilotFixtureDataUrl !== "string" || !pilotFixtureDataUrl.startsWith(prefix)) {
+    throw new UploadClientError("PILOT_FIXTURE_INVALID");
+  }
+  let binary;
+  try {
+    binary = atob(pilotFixtureDataUrl.slice(prefix.length));
+  } catch {
+    throw new UploadClientError("PILOT_FIXTURE_INVALID");
+  }
+  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  const fixture = new Blob([bytes], { type: "image/png" });
+  if (fixture.size !== PILOT_FIXTURE_SIZE || await hashFile(fixture) !== PILOT_FIXTURE_SHA256) {
+    throw new UploadClientError("PILOT_FIXTURE_INVALID");
+  }
+  pilotFixtureBlob = fixture;
+  return fixture;
+}
 
 filePicker.addEventListener("change", () => {
   const files = Array.from(filePicker.files ?? []);
@@ -306,6 +448,10 @@ queueElement.addEventListener("click", async (event) => {
 });
 
 async function handleSelectedFiles(files, requestedTaskId) {
+  if (transportMode !== "local") {
+    selectionStatus.textContent = "File selection is unavailable in this transport mode.";
+    return;
+  }
   if (!taskStore) return;
   if (files.length === 0) {
     selectionStatus.textContent = "No files selected.";
@@ -371,7 +517,7 @@ async function handleSelectedFiles(files, requestedTaskId) {
     task.displayName = file.name;
     task.recheckRequired = false;
     task.progress = receivedProgress(task);
-    await saveTaskState(task, authToken ? "ready" : "waiting-credentials");
+    await saveTaskState(task, isConnected() ? "ready" : "waiting-credentials");
   }
 
   if (files.length === 1 && rejected > 0 && accepted === 0) {
@@ -382,7 +528,7 @@ async function handleSelectedFiles(files, requestedTaskId) {
     ? `${accepted} new task${accepted === 1 ? "" : "s"} queued; ${rejected} file${rejected === 1 ? "" : "s"} skipped. Matching unfinished tasks were reselected.`
     : `${accepted} new task${accepted === 1 ? "" : "s"} queued. Matching unfinished tasks were reselected.`;
   renderQueue();
-  if (authToken && sessionContext) await drainQueue();
+  if (isConnected()) await drainQueue();
 }
 
 function createTask(sha256, size) {
@@ -424,7 +570,7 @@ function receivedProgress(task) {
 }
 
 async function drainQueue() {
-  if (!authToken || !sessionContext || !taskStore) return;
+  if (!isConnected() || !taskStore) return;
   queueRequested = true;
   if (queueRunning) return;
   queueRunning = true;
@@ -432,7 +578,7 @@ async function drainQueue() {
     while (queueRequested) {
       queueRequested = false;
       for (const task of tasks) {
-        if (!authToken || !sessionContext) break;
+        if (!isConnected()) break;
         if (task.state === "failed-integrity" || (task.state === "verified" && !task.recheckRequired)) continue;
         if (!task.recheckRequired && !task.uploadId && !filesByTask.has(task.taskId)) {
           await processTask(task, null);
@@ -447,13 +593,15 @@ async function drainQueue() {
 }
 
 async function processTask(task, file) {
-  if (!authToken || !sessionContext) return;
+  if (!isConnected()) return;
   try {
+    assertTaskAllowedForTransport(task, file);
     const status = await getOrCreateUpload(task);
     task.recheckRequired = false;
     await applyUploadStatus(task, status, file);
   } catch (error) {
-    if (error instanceof UploadClientError && error.status === 401) {
+    if (error instanceof UploadClientError && (error.status === 401 ||
+        (transportMode === "access" && error.code === "NETWORK_ERROR"))) {
       authToken = null;
       sessionContext = null;
       setConnectionStatus("error", friendlyError(error));
@@ -469,6 +617,7 @@ async function processTask(task, file) {
 }
 
 async function getOrCreateUpload(task) {
+  assertTaskAllowedForTransport(task);
   const expected = { sha256: task.sha256, size: task.size };
   if (!task.uploadId) {
     const status = validateUploadStatus(await apiJson("/api/local-v1/uploads", authToken, {
@@ -488,6 +637,7 @@ async function getOrCreateUpload(task) {
 }
 
 async function applyUploadStatus(task, status, file) {
+  assertTaskAllowedForTransport(task, file);
   if (status.uploadId !== task.uploadId) {
     throw new UploadClientError("INVALID_UPLOAD_STATUS");
   }
@@ -517,6 +667,7 @@ async function applyUploadStatus(task, status, file) {
   const received = new Set(status.received);
   for (let index = 0; index < chunkCount; index += 1) {
     if (received.has(index)) continue;
+    assertTaskAllowedForTransport(task, file);
     const start = index * CHUNK_SIZE;
     const end = Math.min(start + CHUNK_SIZE, task.size);
     const chunk = file.slice(start, end);
@@ -611,7 +762,24 @@ async function finishDurableTask(task, status, retryWithoutReceipt = true) {
 }
 
 async function apiJson(path, token = authToken, options = {}) {
+  if (transportMode === "access") {
+    return requestAccessApiJson(
+      accessApiPathFromLocalPath(path),
+      accessConfiguration.apiOrigin,
+      options,
+    );
+  }
   return requestApiJson(path, token, options);
+}
+
+function assertTaskAllowedForTransport(task, file = null) {
+  if (!isAllowedTaskForTransport(transportMode, task.sha256, task.size, file, pilotFixtureBlob)) {
+    throw new UploadClientError(transportMode === "access" ? "PILOT_ONLY" : "TRANSPORT_UNAVAILABLE");
+  }
+}
+
+function isConnected() {
+  return Boolean(sessionContext) && (transportMode === "access" || Boolean(authToken));
 }
 
 function renderQueue() {
@@ -677,7 +845,7 @@ function renderQueue() {
       row.append(details);
     }
 
-    if (visibleState === "needs-file" || visibleState === "error") {
+    if (transportMode === "local" && (visibleState === "needs-file" || visibleState === "error")) {
       const reselect = document.createElement("button");
       reselect.type = "button";
       reselect.className = "text-button reselect-button";
@@ -690,7 +858,7 @@ function renderQueue() {
 }
 
 function visibleTaskState(task) {
-  if (task.recheckRequired || !authToken) {
+  if (task.recheckRequired || !isConnected()) {
     if (task.state === "failed-integrity") return task.state;
     if (task.state === "verified") return "waiting-credentials";
     return "waiting-credentials";

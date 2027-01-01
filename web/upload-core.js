@@ -1,5 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
+import { ACCESS_API_PREFIX, validateHttpsOrigin } from "./access-config.js";
 
 export const MAX_FILE_SIZE = 512 * 1024 * 1024;
 export const CHUNK_SIZE = 4 * 1024 * 1024;
@@ -78,8 +79,12 @@ export function encodeBase64Url(bytes) {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-export function validateSession(session) {
-  if (!isRecord(session) || session.ownerId !== OWNER_ID) {
+export function isAccessOwnerId(value) {
+  return typeof value === "string" && /^access-[a-f0-9]{64}$/.test(value);
+}
+
+export function validateSession(session, ownerValidator = (ownerId) => ownerId === OWNER_ID) {
+  if (!isRecord(session) || typeof ownerValidator !== "function" || !ownerValidator(session.ownerId)) {
     throw new UploadClientError("INVALID_SESSION");
   }
   const rawPublicKey = decodeBase64Url(session.publicKey);
@@ -207,6 +212,58 @@ export async function requestApiJson(path, token, options = {}) {
     throw new UploadClientError("NETWORK_ERROR");
   }
 
+  return readApiJsonResponse(response);
+}
+
+export async function requestAccessApiJson(path, apiOrigin, options = {}) {
+  if (typeof path !== "string" || !path.startsWith(ACCESS_API_PREFIX) ||
+      path.includes("?") || path.includes("#") || path.includes("\\")) {
+    throw new UploadClientError("INVALID_API_PATH");
+  }
+
+  let origin;
+  let requestUrl;
+  try {
+    origin = validateHttpsOrigin(apiOrigin);
+    requestUrl = new URL(path, origin);
+  } catch {
+    throw new UploadClientError("INVALID_API_ORIGIN");
+  }
+  if (requestUrl.origin !== origin || requestUrl.pathname !== path) {
+    throw new UploadClientError("INVALID_API_PATH");
+  }
+
+  const fetcher = options.fetcher ?? globalThis.fetch;
+  if (typeof fetcher !== "function") {
+    throw new UploadClientError("NETWORK_UNAVAILABLE");
+  }
+
+  const headers = new Headers({
+    accept: "application/json",
+    "x-vault-pilot": "1",
+  });
+  if (options.contentType) headers.set("content-type", options.contentType);
+
+  let response;
+  try {
+    response = await fetcher(requestUrl.href, {
+      method: options.method ?? "GET",
+      headers,
+      body: options.body,
+      cache: "no-store",
+      credentials: "include",
+      mode: "cors",
+      redirect: "error",
+      referrerPolicy: "no-referrer",
+    });
+  } catch {
+    throw new UploadClientError("NETWORK_ERROR");
+  }
+
+  return readApiJsonResponse(response);
+}
+
+async function readApiJsonResponse(response) {
   if (response.status !== 200) {
     throw new UploadClientError("HTTP_STATUS", response.status);
   }

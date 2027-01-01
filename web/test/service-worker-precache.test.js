@@ -31,5 +31,6 @@ test("built service worker precaches the actual app JavaScript and CSS", () => {
   }
   assert.match(serviceWorker, /const CACHE_VERSION = "[a-f0-9]{16}";/);
   assert.match(serviceWorker, /requestUrl\.pathname\.startsWith\(apiPath\) \|\| request\.headers\.has\("authorization"\)/);
+  assert.match(serviceWorker, /requestUrl\.origin === scopeUrl\.origin/);
   assert.ok(shellFiles.every((fileName) => !fileName.includes("/api/")));
 });

@@ -31,9 +31,9 @@
           </div>
           <span class="step-mark" aria-hidden="true">A</span>
         </div>
-        <p class="section-copy">Enter the temporary local token and the operator-provided SHA-256 fingerprint for the Mac signing key. Neither value is saved.</p>
+        <p id="pairing-help" class="section-copy">Enter the temporary local token and the operator-provided SHA-256 fingerprint for the Mac signing key. Neither value is saved.</p>
         <form id="pairing-form" autocomplete="off">
-          <label for="mock-token">Local access token</label>
+          <label id="local-token-label" for="mock-token">Local access token</label>
           <input id="mock-token" name="mock-token" type="password" autocomplete="off" spellcheck="false" required>
 
           <label for="key-pin">Mac signing-key fingerprint</label>
@@ -42,6 +42,7 @@
 
           <button id="connect" class="button button-primary" type="submit">Connect and verify key</button>
         </form>
+        <p><a id="access-login" class="access-login-link" hidden>Sign in to receiver</a></p>
         <p id="connection-status" class="status-line" role="status" aria-live="polite" data-connection-state="disconnected">Not connected. Uploads stay paused until the local token and key pin are verified.</p>
       </section>
 
@@ -53,14 +54,17 @@
           </div>
           <span class="step-mark" aria-hidden="true">B</span>
         </div>
-        <p class="section-copy">Files are read in bounded slices. After a reload, select the same files again to resume; the app checks each full digest and size before sending missing chunks.</p>
-        <div class="selection-actions">
+        <p id="selection-help" class="section-copy">Files are read in bounded slices. After a reload, select the same files again to resume; the app checks each full digest and size before sending missing chunks.</p>
+        <div id="local-selection-actions" class="selection-actions">
           <label class="button button-primary" for="file-picker">Select or reselect files</label>
           <input id="file-picker" class="visually-hidden" type="file" multiple>
           <button id="scan-directory" class="button button-secondary" type="button" aria-describedby="directory-help">Scan a folder</button>
           <input id="directory-picker" class="visually-hidden" type="file" multiple webkitdirectory directory>
         </div>
         <p id="directory-help" class="field-help">Folder scanning uses the browser’s directory chooser when supported. Otherwise, select the files manually.</p>
+        <div class="selection-actions">
+          <button id="pilot-fixture-upload" class="button button-primary" type="button" hidden>Send synthetic pilot fixture (475 bytes)</button>
+        </div>
         <p id="selection-status" class="status-line" role="status" aria-live="polite">No files selected.</p>
       </section>
 

@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import Vapor
 import VaultStorage
@@ -7,6 +6,8 @@ public enum ReceiverApplication {
     public static let apiPrefix = "/api/local-v1"
     public static let chunkLimit = 4 * 1024 * 1024
     public static let maximumUploadSize = 512 * 1024 * 1024
+    private static let accessFixtureSize = 475
+    private static let accessFixtureDigest = "d5a71e8d89040b8861be4ccb7e224beaafbc691a8b0920176a39018dd471d70f"
 
     public static func make(
         store: VaultStore,
@@ -28,6 +29,35 @@ public enum ReceiverApplication {
             throw ReceiverConfigurationError.invalidWebRoot
         }
 
+        let app = try await makeServer(port: port)
+        app.middleware.use(
+            ReceiverMiddleware(configuredPort: port, token: token),
+            at: .end
+        )
+        app.middleware.use(
+            FileMiddleware(publicDirectory: resolvedWebRoot.path, defaultFile: "index.html"),
+            at: .end
+        )
+        registerUploadRoutes(app.grouped("api", "local-v1"), store: store, fixtureOnly: false)
+        return app
+    }
+
+    static func makeAccessPilot(
+        configuration: AccessPilotConfiguration,
+        authenticate: @escaping @Sendable (String) async throws -> Void
+    ) async throws -> (app: Application, fingerprint: String) {
+        let store = try VaultStore(root: configuration.storageRoot, ownerID: configuration.ownerID)
+        let fingerprint = try signingKeyFingerprint(for: await store.session(), ownerID: configuration.ownerID)
+        let app = try await makeServer(port: configuration.port)
+        app.middleware.use(AccessPilotMiddleware(configuration: configuration, authenticate: authenticate), at: .end)
+        app.get("access", "login") { _ in
+            Response(status: .seeOther, headers: ["Location": "\(configuration.webOrigin)/"])
+        }
+        registerUploadRoutes(app.grouped("api", "access-v1"), store: store, fixtureOnly: true)
+        return (app, fingerprint)
+    }
+
+    private static func makeServer(port: Int) async throws -> Application {
         let app = try await Application.make(.production)
         app.logger.logLevel = .critical
         app.routes.defaultMaxBodySize = "16kb"
@@ -37,17 +67,10 @@ public enum ReceiverApplication {
         app.http.server.configuration.supportPipelining = false
         app.http.server.configuration.requestDecompression = .disabled
         app.http.server.configuration.idleTimeout = .seconds(30)
+        return app
+    }
 
-        app.middleware.use(
-            ReceiverMiddleware(configuredPort: port, token: token),
-            at: .end
-        )
-        app.middleware.use(
-            FileMiddleware(publicDirectory: resolvedWebRoot.path, defaultFile: "index.html"),
-            at: .end
-        )
-
-        let api = app.grouped("api", "local-v1")
+    private static func registerUploadRoutes(_ api: any RoutesBuilder, store: VaultStore, fixtureOnly: Bool) {
         api.get("session") { _ async throws -> Response in
             try jsonResponse(await store.session())
         }
@@ -64,6 +87,9 @@ public enum ReceiverApplication {
             guard manifest.size > 0, isLowercaseSHA256(manifest.sha256) else {
                 throw StorageError.invalidInput
             }
+            if fixtureOnly, manifest.size != accessFixtureSize || manifest.sha256 != accessFixtureDigest {
+                throw Abort(.unprocessableEntity)
+            }
             return try jsonResponse(
                 await store.create(
                     requestId: manifest.requestId,
@@ -77,8 +103,8 @@ public enum ReceiverApplication {
             .PUT,
             ["uploads", ":uploadId", "chunks", ":index"],
             // Vapor rejects a body whose accumulated size reaches the limit.
-            // One extra byte accepts an exact 4 MiB chunk and still rejects larger bodies.
-            body: .collect(maxSize: ByteCount(value: chunkLimit + 1))
+            // One extra byte accepts the exact limit and still rejects larger bodies.
+            body: .collect(maxSize: ByteCount(value: (fixtureOnly ? accessFixtureSize : chunkLimit) + 1))
         ) { request async throws -> Response in
             guard let uploadID = uploadID(from: request),
                   let index = chunkIndex(from: request),
@@ -90,6 +116,10 @@ public enum ReceiverApplication {
             }
 
             let data = body.getData(at: body.readerIndex, length: body.readableBytes) ?? Data()
+            if fixtureOnly, index != 0 || data.count != accessFixtureSize
+                || AccessPilotConfiguration.digest(data) != accessFixtureDigest {
+                throw Abort(.unprocessableEntity)
+            }
             return try jsonResponse(
                 await store.putChunk(uploadID: uploadID, index: index, data: data)
             )
@@ -112,18 +142,16 @@ public enum ReceiverApplication {
             }
             return try jsonResponse(await store.commit(uploadID: uploadID))
         }
-
-        return app
     }
 
-    public static func signingKeyFingerprint(for session: SessionResponse) throws -> String {
-        guard session.ownerId == "local-fixture",
+    public static func signingKeyFingerprint(for session: SessionResponse, ownerID: String = "local-fixture") throws -> String {
+        guard session.ownerId == ownerID,
               let bytes = decodeBase64URL(session.publicKey),
               bytes.count == 65,
               bytes.first == 0x04 else {
             throw ReceiverConfigurationError.invalidSigningKey
         }
-        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        return AccessPilotConfiguration.digest(bytes)
     }
 
     private static func requestBodyData(_ request: Request) throws -> Data {
@@ -339,6 +367,80 @@ private struct ReceiverMiddleware: AsyncMiddleware {
             difference |= Int(a ^ b)
         }
         return difference == 0
+    }
+}
+
+private struct AccessPilotMiddleware: AsyncMiddleware {
+    let configuration: AccessPilotConfiguration
+    let authenticate: @Sendable (String) async throws -> Void
+    private let gate = RequestGate(limit: 8)
+
+    func respond(to request: Request, chainingTo next: any AsyncResponder) async throws -> Response {
+        let origins = request.headers[canonicalForm: "origin"]
+        let trustedOrigin = origins.count == 1 && origins[0] == configuration.webOrigin
+        let response: Response
+        if await gate.acquire() {
+            response = await authorizedResponse(to: request, chainingTo: next, trustedOrigin: trustedOrigin)
+            await gate.release()
+        } else {
+            response = errorResponse(code: "service_busy", status: 503)
+        }
+        response.headers.replaceOrAdd(name: "Cache-Control", value: "private, no-store")
+        response.headers.replaceOrAdd(name: "Vary", value: "Origin")
+        response.headers.replaceOrAdd(name: "Referrer-Policy", value: "no-referrer")
+        if trustedOrigin {
+            response.headers.replaceOrAdd(name: "Access-Control-Allow-Origin", value: configuration.webOrigin)
+            response.headers.replaceOrAdd(name: "Access-Control-Allow-Credentials", value: "true")
+        }
+        return response
+    }
+
+    private func authorizedResponse(
+        to request: Request,
+        chainingTo next: any AsyncResponder,
+        trustedOrigin: Bool
+    ) async -> Response {
+        let hosts = request.headers[canonicalForm: "host"]
+        guard hosts.count == 1, hosts[0] == configuration.apiHost else {
+            return errorResponse(code: "invalid_origin", status: 403)
+        }
+        let path = request.url.path
+        let isLogin = path == "/access/login" && request.method == .GET
+        guard isLogin || path.hasPrefix("/api/access-v1/") else {
+            return errorResponse(code: "not_found", status: 404)
+        }
+        let components = path.split(separator: "/")
+        guard path == "/" + components.joined(separator: "/"), !path.contains("%"),
+              !components.contains("."), !components.contains(".."), request.url.query == nil else {
+            return errorResponse(code: "invalid_input", status: 400)
+        }
+        if isLogin {
+            guard request.headers[canonicalForm: "origin"].isEmpty || trustedOrigin else {
+                return errorResponse(code: "invalid_origin", status: 403)
+            }
+        } else {
+            // Access answers preflight at the edge. Only actual API requests enter here.
+            let pilotValues = request.headers[canonicalForm: "x-vault-pilot"]
+            guard trustedOrigin, pilotValues.count == 1, pilotValues.first == "1",
+                  request.method == .GET || request.method == .POST || request.method == .PUT else {
+                return errorResponse(code: "invalid_origin", status: 403)
+            }
+        }
+        let assertions = request.headers[canonicalForm: "cf-access-jwt-assertion"]
+        guard assertions.count == 1, let assertion = assertions.first,
+              request.headers[canonicalForm: "authorization"].isEmpty else {
+            return errorResponse(code: "unauthorized", status: 401)
+        }
+        do {
+            try await authenticate(String(assertion))
+        } catch {
+            return errorResponse(code: "unauthorized", status: 401)
+        }
+        do {
+            return try await next.respond(to: request)
+        } catch {
+            return errorResponse(for: error)
+        }
     }
 }
 

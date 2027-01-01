@@ -16,7 +16,9 @@ mini (`Macmini9,1`) on macOS 27.2.1 with Swift 6.4.2, Node.js 25.8.2, and Chrome
 | Signed Photos CLI | PASS | The signed executable validated the pinned PNG through standard input, rejected changed, short and oversized data, and rejected Photos commands from the build account even with the test username in the environment. Ten hostless tests passed, including repeat UUIDs, a later trial after success, and unresolved attempts that block both GUI and CLI imports. |
 | Isolated Photos library | PASS | The signed probe received add-only authorization in a dedicated macOS test account with an empty System Photo Library. It reported `IMPORTED` from the background while the primary user remained in the physical foreground. Repeating the same run ID returned the same result. The operator observed one photo and exported its unmodified original. |
 | iCloud.com original read-back | PASS | After enabling iCloud Photos with a dedicated Apple Account, the operator confirmed that the synthetic photo appeared on iCloud.com and downloaded its unmodified original. The download matched the Mac receiver's recovered file and the checked-in PNG byte for byte. |
-| Live Cloudflare | NOT RUN | This checkpoint uses a loopback mock identity. |
+| Access pilot receiver | PASS (local tests) | Swift tests covered the Access host and origin checks, fixture-only persistence, isolated receipt owner, RS256 JWT verification and claim failures, and signing-key rotation with generated test keys. |
+| Access pilot in isolated Chrome | PASS (simulated edge) | A loopback HTTPS test served the pilot PWA and an API fixture on separate origins. Chrome required the login cookie, completed CORS preflight, uploaded the bundled PNG, verified a signed fixture receipt, and kept API responses out of the service worker cache. |
+| Live Cloudflare | NOT RUN | The [Access pilot](cloudflare-access-pilot.md) describes the operator-run synthetic test with hosted Pages, Access, and Tunnel. |
 
 The Photos acceptance followed the [isolated import procedure](isolated-photos-import.md)
 on macOS 27.2.1 (26B131). The signed probe was built at
