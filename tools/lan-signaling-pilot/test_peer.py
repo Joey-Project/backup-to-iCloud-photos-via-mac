@@ -180,6 +180,7 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
         opened = asyncio.get_running_loop().create_future()
         data_channel.on("open", lambda: opened.set_result(None) if not opened.done() else None)
         data_channel.on("message", lambda value: echo.set_result(value) if not echo.done() else None)
+        next_browser: RTCPeerConnection | None = None
         try:
             damaged = dict(packet)
             last = damaged["ciphertext"][-1]
@@ -218,6 +219,38 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
             data_channel.send(b"not-the-synthetic-probe")
             await asyncio.wait_for(closed, timeout=5)
 
+            next_browser, next_channel, next_packet, _ = await self.make_offer_packet()
+            next_opened = asyncio.get_running_loop().create_future()
+            next_channel.on("open", lambda: next_opened.set_result(None) if not next_opened.done() else None)
+            next_response = await self.client.post(
+                "/offer",
+                json=next_packet,
+                headers=self.headers(origin=RELAY_ORIGIN),
+            )
+            self.assertEqual(next_response.status, 200, await next_response.text())
+            next_answer = json.loads(peer.decrypt_packet(KEY, "answer", await next_response.json()))
+            await next_browser.setRemoteDescription(RTCSessionDescription(sdp=next_answer["sdp"], type="answer"))
+            await asyncio.wait_for(next_opened, timeout=10)
+            await next_browser.close()
+
+            state = self.client.server.app[peer.PEER_STATE_KEY]
+            for _ in range(100):
+                if not state.peers:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertFalse(state.peers, "closed loopback peer retained an active slot")
+
+            third_browser, _, third_packet, _ = await self.make_offer_packet()
+            try:
+                third_response = await self.client.post(
+                    "/offer",
+                    json=third_packet,
+                    headers=self.headers(origin=RELAY_ORIGIN),
+                )
+                self.assertEqual(third_response.status, 200, await third_response.text())
+            finally:
+                await third_browser.close()
+
             await self.client.close()
             self.client = TestClient(TestServer(peer.create_app(make_config())))
             await self.client.start_server()
@@ -229,6 +262,8 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(after_restart.status, 409)
         finally:
             await browser.close()
+            if next_browser is not None:
+                await next_browser.close()
 
     async def test_post_requires_exact_origin(self) -> None:
         response = await self.client.post("/offer", json={}, headers=self.headers(origin="https://attacker.example"))

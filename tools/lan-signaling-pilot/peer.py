@@ -398,6 +398,7 @@ class PeerState:
         self.relay_origin = f"http://{self.expected_host}"
         self.challenges: OrderedDict[str, float] = OrderedDict()
         self.peers: dict[str, RTCPeerConnection | None] = {}
+        self.peer_timers: dict[str, asyncio.Task[None]] = {}
         self.peer_tasks: set[asyncio.Task[None]] = set()
         self.http_in_flight = 0
 
@@ -523,9 +524,20 @@ def peer_answer_payload(session: str, challenge_value: str, sdp: str) -> bytes:
     ).encode("ascii")
 
 
-async def close_peer(state: PeerState, session: str, peer: RTCPeerConnection) -> None:
-    if state.peers.get(session) is peer:
-        state.peers.pop(session, None)
+async def close_peer(
+    state: PeerState,
+    session: str,
+    peer: RTCPeerConnection,
+    *,
+    cancel_timer: bool = True,
+) -> None:
+    if state.peers.get(session) is not peer:
+        return
+    state.peers.pop(session, None)
+    timer = state.peer_timers.pop(session, None)
+    current_task = asyncio.current_task()
+    if cancel_timer and timer is not None and timer is not current_task and not timer.done():
+        timer.cancel()
     try:
         await peer.close()
     except Exception:
@@ -535,9 +547,12 @@ async def close_peer(state: PeerState, session: str, peer: RTCPeerConnection) ->
 async def expire_peer(state: PeerState, session: str, peer: RTCPeerConnection) -> None:
     try:
         await asyncio.sleep(PEER_LIFETIME_SECONDS)
-        await close_peer(state, session, peer)
+        await close_peer(state, session, peer, cancel_timer=False)
     except asyncio.CancelledError:
         raise
+    finally:
+        if state.peer_timers.get(session) is asyncio.current_task():
+            state.peer_timers.pop(session, None)
 
 
 async def offer(request: web.Request) -> web.Response:
@@ -603,6 +618,15 @@ async def offer(request: web.Request) -> web.Response:
             channel.send(PROBE)
             state.telemetry_event("probe_echoed")
 
+        @channel.on("close")
+        async def on_probe_channel_close() -> None:
+            await close_peer(state, session, peer)
+
+    @peer.on("connectionstatechange")
+    async def on_connection_state_change() -> None:
+        if peer.connectionState in {"failed", "closed"}:
+            await close_peer(state, session, peer)
+
     try:
         async with asyncio.timeout(12.0):
             await peer.setRemoteDescription(RTCSessionDescription(sdp=str(message["sdp"]), type="offer"))
@@ -616,8 +640,11 @@ async def offer(request: web.Request) -> web.Response:
         encrypted = encrypt_packet(state.config.key, "answer", answer)
         response = web.json_response(encrypted)
         state.telemetry_event("offer_answered")
+        if state.peers.get(session) is not peer or peer.connectionState in {"failed", "closed"}:
+            raise ValueError("peer closed before answer publication")
         task = asyncio.create_task(expire_peer(state, session, peer))
         state.peer_tasks.add(task)
+        state.peer_timers[session] = task
         task.add_done_callback(state.peer_tasks.discard)
         return response
     except asyncio.CancelledError:
@@ -637,6 +664,7 @@ async def cleanup_peers(app: web.Application) -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
     peers = [peer for peer in state.peers.values() if peer is not None]
     state.peers.clear()
+    state.peer_timers.clear()
     if peers:
         await asyncio.gather(*(peer.close() for peer in peers), return_exceptions=True)
 
