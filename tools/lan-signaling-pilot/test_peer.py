@@ -373,8 +373,10 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
         )
         await relay_client.start_server()
         browser: RTCPeerConnection | None = None
+        probe_timeout_patch = patch.object(peer, "PEER_LIFETIME_SECONDS", 0.05)
+        probe_timeout_patch.start()
         try:
-            browser, channel, packet, _ = await self.make_offer_packet(
+            browser, channel, packet, session = await self.make_offer_packet(
                 channel_label="vault-upload-v1",
                 client=relay_client,
             )
@@ -391,6 +393,10 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
             answer = json.loads(peer.decrypt_packet(KEY, "answer", await response.json()))
             await browser.setRemoteDescription(RTCSessionDescription(sdp=answer["sdp"], type="answer"))
             await asyncio.wait_for(opened, timeout=10)
+            await asyncio.sleep(0.1)
+            relay_state = relay_client.server.app[peer.PEER_STATE_KEY]
+            self.assertIn(session, relay_state.peers)
+            self.assertNotIn(session, relay_state.peer_timers)
 
             async def request(method: str, path: str, body: bytes = b"") -> dict[str, Any]:
                 request_id = str(uuid4())
@@ -430,6 +436,47 @@ class PeerHTTPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls[1]["body"], manifest)
             self.assertEqual(calls[2]["content_type"], "application/octet-stream")
             self.assertEqual(calls[2]["body"], chunk)
+        finally:
+            probe_timeout_patch.stop()
+            if browser is not None:
+                await browser.close()
+            await relay_client.close()
+            await upstream_server.close()
+
+    async def test_upload_peer_without_an_open_channel_expires_at_open_deadline(self) -> None:
+        upstream_app = web.Application()
+
+        async def session(_: web.Request) -> web.Response:
+            return web.json_response({"ownerId": "fixture"}, headers={"Cache-Control": "no-store"})
+
+        upstream_app.router.add_get("/api/lan-v1/session", session)
+        upstream_server = TestServer(upstream_app, host="127.0.0.1")
+        await upstream_server.start_server()
+        upload_app = peer.create_app(
+            make_config(receiver_port=upstream_server.port, receiver_token=RECEIVER_TOKEN)
+        )
+        relay_client = TestClient(TestServer(upload_app))
+        await relay_client.start_server()
+        browser: RTCPeerConnection | None = None
+        try:
+            with patch.object(peer, "UPLOAD_CHANNEL_OPEN_TIMEOUT_SECONDS", 0.2):
+                browser, _, packet, _ = await self.make_offer_packet(
+                    channel_label="vault-upload-v1",
+                    client=relay_client,
+                )
+                response = await relay_client.post(
+                    "/offer",
+                    json=packet,
+                    headers=self.headers(origin=RELAY_ORIGIN),
+                )
+                self.assertEqual(response.status, 200, await response.text())
+                state = upload_app[peer.PEER_STATE_KEY]
+                for _ in range(100):
+                    if not state.peers and not state.peer_timers:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertFalse(state.peers, "upload peer without an open channel was not expired")
+                self.assertFalse(state.peer_timers, "upload open-deadline timer was not cleaned up")
         finally:
             if browser is not None:
                 await browser.close()

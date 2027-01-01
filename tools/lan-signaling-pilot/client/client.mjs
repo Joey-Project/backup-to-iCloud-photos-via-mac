@@ -601,7 +601,7 @@ export class LanApiTransport {
     this.uuid = uuid;
     this.channel = null;
     this.pending = new Map();
-    this.busy = false;
+    this.busyChannel = null;
   }
 
   attach(channel) {
@@ -666,12 +666,12 @@ export class LanApiTransport {
     }
   }
 
-  async request(method, path, body = null) {
+  async request(method, path, body = null, expectedChannel = this.channel) {
     const size = validateLanRequest(method, path, body);
-    if (!this.channel || this.channel.readyState !== "open") throw new Error("LAN channel unavailable");
-    if (this.busy || this.pending.size !== 0) throw new Error("Only one LAN request may be in flight");
-    this.busy = true;
-    const channel = this.channel;
+    if (!expectedChannel || this.channel !== expectedChannel || expectedChannel.readyState !== "open") throw new Error("LAN channel unavailable");
+    if (this.busyChannel === expectedChannel || this.pending.size !== 0) throw new Error("Only one LAN request may be in flight");
+    this.busyChannel = expectedChannel;
+    const channel = expectedChannel;
     try {
       const id = this.uuid();
       if (!API_UUID.test(id)) throw new Error("Invalid request id");
@@ -684,12 +684,14 @@ export class LanApiTransport {
         }, this.timeoutMs);
         this.pending.set(id, { resolve, reject, timer });
       });
+      response.catch(() => {});
       try {
         if (this.channel !== channel || channel.readyState !== "open") throw new Error("LAN channel closed");
         channel.send(header);
         if (size) {
           const bytes = body instanceof Blob ? new Uint8Array(await body.arrayBuffer()) :
             body instanceof Uint8Array ? body : typeof body === "string" ? textEncoder.encode(body) : new Uint8Array(body);
+          if (this.channel !== channel || channel.readyState !== "open") throw new Error("LAN channel changed while reading body");
           if (bytes.byteLength !== size) throw new Error("LAN body length changed");
           await this.sendBinary(bytes, id, channel);
         }
@@ -701,7 +703,7 @@ export class LanApiTransport {
       }
       return await response;
     } finally {
-      this.busy = false;
+      if (this.busyChannel === expectedChannel) this.busyChannel = null;
     }
   }
 }

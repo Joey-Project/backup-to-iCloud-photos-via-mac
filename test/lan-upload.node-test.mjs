@@ -97,7 +97,34 @@ function bitmap(pixel) {
   return bytes;
 }
 
-test('Chrome backs up and resumes synthetic originals over the paired WebRTC channel', {
+async function startVault(t, directory, appOrigin) {
+  await mkdir(directory);
+  const reserved = createServer();
+  const receiverPort = await listen(reserved);
+  await new Promise(resolveClose => reserved.close(resolveClose));
+  const receiver = resolve(process.env.VAULT_RECEIVER_BIN);
+  const peer = fileURLToPath(new URL('../tools/lan-signaling-pilot/peer.py', import.meta.url));
+  const ownerId = `lan-${randomUUID()}`;
+  const vault = join(directory, 'vault');
+  const tokenPath = join(directory, 'bridge-token');
+  const secretPath = join(directory, 'pairing-key');
+  const token = randomBytes(32).toString('hex');
+  const secret = randomBytes(32).toString('base64url');
+  await writeFile(tokenPath, token, { mode: 0o600 });
+  await writeFile(secretPath, secret + '\n', { mode: 0o600 });
+  const ownerOptions = ['--data-root', vault, '--owner-id', ownerId];
+  const receiverProcess = await start(t, receiver, ['serve-lan', ...ownerOptions,
+    '--port', String(receiverPort), '--token-file', tokenPath], /^PUBLIC_KEY_SHA256=([a-f0-9]{64})$/m);
+  const peerProcess = await start(t, process.env.LAN_PILOT_PYTHON, [peer, '--bind', loopback,
+    '--relay-host', relayHost, '--port', '0', '--app-origin', appOrigin, '--key-file', secretPath,
+    '--receiver-port', String(receiverPort), '--receiver-token-file', tokenPath, '--telemetry'],
+  /listening at http:\/\/vault-test\.local:(\d+)\/relay/);
+
+  return { receiver, receiverPort, receiverProcess, peerProcess, ownerOptions, token, secret,
+    fingerprint: receiverProcess.ready, relayPort: peerProcess.ready };
+}
+
+test('Chrome resumes originals and keeps pending WebRTC uploads bound to their paired Vault', {
   skip: !(process.env.VAULT_RECEIVER_BIN && process.env.CHROME_BINARY &&
     process.env.LAN_PILOT_PYTHON && process.env.VAULT_LAN_WEB_ROOT) &&
     'Set VAULT_RECEIVER_BIN, CHROME_BINARY, LAN_PILOT_PYTHON, and VAULT_LAN_WEB_ROOT.',
@@ -106,28 +133,8 @@ test('Chrome backs up and resumes synthetic originals over the paired WebRTC cha
   const scratch = await mkdtemp(join(tmpdir(), 'photo-vault-lan-test-'));
   t.after(() => rm(scratch, { recursive: true, force: true }));
   const shell = await serveShell(t, scratch);
-  const reserved = createServer();
-  const receiverPort = await listen(reserved);
-  await new Promise(resolveClose => reserved.close(resolveClose));
-  const receiver = resolve(process.env.VAULT_RECEIVER_BIN);
-  const peer = fileURLToPath(new URL('../tools/lan-signaling-pilot/peer.py', import.meta.url));
-  const ownerId = `lan-${randomUUID()}`;
-  const vault = join(scratch, 'vault');
-  const tokenPath = join(scratch, 'bridge-token');
-  const secretPath = join(scratch, 'pairing-key');
-  const token = randomBytes(32).toString('hex');
-  const secret = randomBytes(32).toString('base64url');
-  await writeFile(tokenPath, token, { mode: 0o600 });
-  await writeFile(secretPath, secret + '\n', { mode: 0o600 });
-  const ownerOptions = ['--data-root', vault, '--owner-id', ownerId];
-  const receiverProcess = await start(t, receiver, ['serve-lan', ...ownerOptions,
-    '--port', String(receiverPort), '--token-file', tokenPath], /^PUBLIC_KEY_SHA256=([a-f0-9]{64})$/m);
-  const fingerprint = receiverProcess.ready;
-  const peerProcess = await start(t, process.env.LAN_PILOT_PYTHON, [peer, '--bind', loopback,
-    '--relay-host', relayHost, '--port', '0', '--app-origin', shell.origin, '--key-file', secretPath,
-    '--receiver-port', String(receiverPort), '--receiver-token-file', tokenPath, '--telemetry'],
-  /listening at http:\/\/vault-test\.local:(\d+)\/relay/);
-  const relayPort = peerProcess.ready;
+  const firstVault = await startVault(t, join(scratch, 'first-vault'), shell.origin);
+  const { receiver, receiverPort, receiverProcess, peerProcess, ownerOptions, token, fingerprint } = firstVault;
   const page = await launchChrome(t, [`--ignore-certificate-errors-spki-list=${shell.trust}`,
     `--host-resolver-rules=MAP ${relayHost} ${loopback}`]);
   await page.navigate(shell.origin);
@@ -155,8 +162,8 @@ test('Chrome backs up and resumes synthetic originals over the paired WebRTC cha
     }
   }
 
-  async function connect(pin, condition) {
-    const fields = { 'lan-host': relayHost, 'lan-port': relayPort, 'lan-key': secret, 'key-pin': pin };
+  async function connect(vault, pin) {
+    const fields = { 'lan-host': relayHost, 'lan-port': vault.relayPort, 'lan-key': vault.secret, 'key-pin': pin };
     await page.evaluate(`(() => {
       for (const [id, value] of Object.entries(${JSON.stringify(fields)})) {
         const field = document.getElementById(id);
@@ -166,6 +173,10 @@ test('Chrome backs up and resumes synthetic originals over the paired WebRTC cha
       document.querySelector('#lan-connect').click();
     })()`, { userGesture: true });
     let clicked = false;
+    const condition = pin === vault.fingerprint
+      ? `document.querySelector('#connection-status').dataset.connectionState === 'connected' &&
+        document.querySelector('#connection-status').dataset.expectedPin === ${JSON.stringify(pin)}`
+      : `document.querySelector('#connection-status').textContent.includes('Key pin mismatch')`;
     await waitForBrowser(async () => {
       if (await page.evaluate(condition)) return true;
       if (!clicked) clicked = await clickFallback();
@@ -173,10 +184,8 @@ test('Chrome backs up and resumes synthetic originals over the paired WebRTC cha
     }, 'LAN session check');
   }
 
-  await connect(`${fingerprint[0] === '0' ? '1' : '0'}${fingerprint.slice(1)}`,
-    'document.querySelector("#connection-status").textContent.includes("Key pin mismatch")');
-  await connect(fingerprint,
-    'document.querySelector("#connection-status")?.dataset.connectionState === "connected"');
+  await connect(firstVault, `${fingerprint[0] === '0' ? '1' : '0'}${fingerprint.slice(1)}`);
+  await connect(firstVault, fingerprint);
 
   // Interrupt the data channel before the second PUT starts, after the first PUT has been acknowledged.
   await page.evaluate(`(() => {
@@ -235,6 +244,50 @@ test('Chrome backs up and resumes synthetic originals over the paired WebRTC cha
     JSON.stringify(repeatID) + '))'), [], 'deduplication needs no repeat chunk writes');
   assert.equal(await page.evaluate(`performance.getEntriesByType('resource').some(entry =>
     new URL(entry.name).pathname.startsWith('/api/'))`), false, 'the LAN PWA sends no browser HTTP API requests');
+
+  // Hold the local queue save after the first Vault creates an upload, before its first chunk is sent.
+  const nextVault = await startVault(t, join(scratch, 'second-vault'), shell.origin);
+  const pendingPath = join(scratch, 'pending.bmp');
+  await writeFile(pendingPath, bitmap(0x53));
+  await page.evaluate(`(() => {
+    const put = IDBObjectStore.prototype.put;
+    const complete = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
+    let heldTransaction;
+    IDBObjectStore.prototype.put = function(value, ...args) {
+      if (!heldTransaction && this.name === 'tasks' && value.state === 'uploading') {
+        heldTransaction = this.transaction;
+        window.testHeldUpload = value.uploadId.toLowerCase();
+      }
+      return put.call(this, value, ...args);
+    };
+    Object.defineProperty(IDBTransaction.prototype, 'oncomplete', {
+      ...complete,
+      set(callback) {
+        if (this !== heldTransaction) return complete.set.call(this, callback);
+        complete.set.call(this, event => {
+          window.testReleaseSave = () => {
+            IDBObjectStore.prototype.put = put;
+            Object.defineProperty(IDBTransaction.prototype, 'oncomplete', complete);
+            callback.call(this, event);
+          };
+        });
+      },
+    });
+  })()`);
+  await page.selectFiles('#file-picker', [pendingPath]);
+  const pendingID = await waitForBrowser(() => page.evaluate('window.testReleaseSave && window.testHeldUpload'),
+    'the first Vault upload held before its first chunk');
+  await connect(nextVault, nextVault.fingerprint);
+  await page.evaluate('window.testReleaseSave()');
+  await page.selectFiles('#file-picker', [originalPath]);
+  await waitForBrowser(async () => (await verifiedIDs()).length === 4,
+    'a new upload verified at the second Vault');
+  assert.equal(await page.evaluate(`window.testChunkSends.some(path => path.includes(${JSON.stringify(pendingID)}))`),
+    false, 'the in-flight upload from the first Vault must send no chunks on the second channel');
+  assert.equal(await page.evaluate(`Array.from(document.querySelectorAll('[data-upload-id]')).find(row =>
+    row.dataset.uploadId.toLowerCase() === ${JSON.stringify(pendingID)} && row.dataset.uploadState
+  )?.dataset.uploadState`), 'waiting-credentials');
+
   await page.navigate('about:blank');
   await peerProcess.stop();
   await receiverProcess.stop();

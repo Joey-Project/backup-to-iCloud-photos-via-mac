@@ -229,10 +229,15 @@ function initializeLanPilot() {
       };
       if (state !== "connected") {
         lanSessionGeneration += 1;
-        sessionContext = null;
+        if (state !== "recovering" || lanApi.channel?.readyState !== "open") sessionContext = null;
         setConnectionStatus(state === "needs-click" ? "error" : "connecting", messages[state] ?? "LAN connection unavailable.");
       } else if (lanApi.channel?.readyState === "open") {
-        void checkLanSession();
+        if (sessionContext?.channel === lanApi.channel && sessionContext.pairing === lanPilot?.pairing) {
+          setConnectionStatus("connected", "Connected over the direct LAN channel. The receiver signing key matches the operator pin.");
+          void drainQueue();
+        } else {
+          void checkLanSession();
+        }
       }
       lanRetry.hidden = state !== "needs-click";
       lanRetry.disabled = state !== "needs-click";
@@ -246,6 +251,7 @@ async function checkLanSession() {
   const pairing = lanPilot?.pairing;
   const generation = lanSessionGeneration;
   if (!channel || !pairing?.pin) return;
+  if (sessionContext?.channel === channel && sessionContext.pairing === pairing && channel.readyState === "open") return;
   if (lanSessionCheck?.channel === channel && lanSessionCheck.pairing === pairing && lanSessionCheck.generation === generation) return lanSessionCheck.promise;
   const promise = validateLanSession(channel, pairing, generation);
   lanSessionCheck = { channel, pairing, generation, promise };
@@ -258,7 +264,7 @@ async function checkLanSession() {
 
 async function validateLanSession(channel, pairing, generation) {
   try {
-    const session = validateSession(await apiJson("/api/local-v1/session"), ownerId =>
+    const session = validateSession(await readApiJsonResponse(await lanApi.request("GET", "/session", null, channel)), ownerId =>
       typeof ownerId === "string" && /^lan-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(ownerId));
     if (channel !== lanApi.channel || channel?.readyState !== "open" || pairing !== lanPilot.pairing || generation !== lanSessionGeneration) return;
     const fingerprint = await fingerprintPublicKey(session.rawPublicKey);
@@ -273,7 +279,7 @@ async function validateLanSession(channel, pairing, generation) {
     }
     const signingKey = await crypto.subtle.importKey("raw", session.rawPublicKey, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
     if (channel !== lanApi.channel || channel?.readyState !== "open" || pairing !== lanPilot.pairing || generation !== lanSessionGeneration) return;
-    sessionContext = { ownerId: session.ownerId, signingKey, scope: `${pairing.origin}|${expectedPin}` };
+    sessionContext = { ownerId: session.ownerId, signingKey, scope: `${pairing.origin}|${expectedPin}`, channel, pairing };
     setConnectionStatus("connected", "Connected over the direct LAN channel. The receiver signing key matches the operator pin.", fingerprint);
     renderQueue();
     await drainQueue();
@@ -750,13 +756,17 @@ async function drainQueue() {
 }
 
 async function processTask(task, file) {
-  if (!isConnected()) return;
+  const session = sessionContext;
+  if (!isConnected() || !isCurrentSession(session)) return;
   try {
+    assertCurrentSession(session);
     assertTaskAllowedForTransport(task, file);
-    const status = await getOrCreateUpload(task);
+    const status = await getOrCreateUpload(task, session);
+    assertCurrentSession(session);
     task.recheckRequired = false;
-    await applyUploadStatus(task, status, file);
+    await applyUploadStatus(task, status, file, session);
   } catch (error) {
+    if (!isCurrentSession(session)) return;
     if (error instanceof UploadClientError && (error.status === 401 ||
         (transportMode === "access" && error.code === "NETWORK_ERROR"))) {
       authToken = null;
@@ -773,7 +783,18 @@ async function processTask(task, file) {
   }
 }
 
-async function getOrCreateUpload(task) {
+function isCurrentSession(session) {
+  if (!session || sessionContext !== session) return false;
+  return transportMode !== "lan" || (session.channel === lanApi.channel &&
+    session.channel?.readyState === "open" && session.pairing === lanPilot?.pairing);
+}
+
+function assertCurrentSession(session) {
+  if (!isCurrentSession(session)) throw new Error("Receiver session changed; upload paused.");
+}
+
+async function getOrCreateUpload(task, session) {
+  assertCurrentSession(session);
   assertTaskAllowedForTransport(task);
   const expected = { sha256: task.sha256, size: task.size };
   if (!task.uploadId) {
@@ -781,19 +802,23 @@ async function getOrCreateUpload(task) {
       method: "POST",
       contentType: "application/json",
       body: JSON.stringify({ requestId: task.requestId, sha256: task.sha256, size: task.size }),
-    }), expected);
+    }, session), expected);
+    assertCurrentSession(session);
     task.uploadId = status.uploadId;
     task.chunkSize = status.chunkSize;
     task.received = [...status.received];
     await taskStore.save(task);
+    assertCurrentSession(session);
     renderQueue();
     return status;
   }
-  const status = await apiJson(`/api/local-v1/uploads/${task.uploadId}`, authToken);
+  const status = await apiJson(`/api/local-v1/uploads/${task.uploadId}`, authToken, {}, session);
+  assertCurrentSession(session);
   return validateUploadStatus(status, { ...expected, uploadId: task.uploadId });
 }
 
-async function applyUploadStatus(task, status, file) {
+async function applyUploadStatus(task, status, file, session) {
+  assertCurrentSession(session);
   assertTaskAllowedForTransport(task, file);
   if (status.uploadId !== task.uploadId) {
     throw new UploadClientError("INVALID_UPLOAD_STATUS");
@@ -804,26 +829,30 @@ async function applyUploadStatus(task, status, file) {
   if (action === "failed-integrity") {
     filesByTask.delete(task.taskId);
     await saveTaskState(task, "failed-integrity");
+    assertCurrentSession(session);
     return;
   }
   if (action === "verify-receipt") {
-    await finishDurableTask(task, status);
+    await finishDurableTask(task, status, true, session);
     return;
   }
   if (action === "commit") {
-    await commitUpload(task);
+    await commitUpload(task, session);
     return;
   }
   if (action === "reselect-source") {
     await saveTaskState(task, "needs-file");
+    assertCurrentSession(session);
     return;
   }
 
   await saveTaskState(task, "uploading");
+  assertCurrentSession(session);
   const chunkCount = Math.ceil(task.size / CHUNK_SIZE);
   const received = new Set(status.received);
   for (let index = 0; index < chunkCount; index += 1) {
     if (received.has(index)) continue;
+    assertCurrentSession(session);
     assertTaskAllowedForTransport(task, file);
     const start = index * CHUNK_SIZE;
     const end = Math.min(start + CHUNK_SIZE, task.size);
@@ -835,7 +864,8 @@ async function applyUploadStatus(task, status, file) {
       method: "PUT",
       contentType: "application/octet-stream",
       body: chunk,
-    });
+    }, session);
+    assertCurrentSession(session);
     if (!Number.isSafeInteger(ack.index) || ack.index !== index) {
       throw new UploadClientError("INVALID_CHUNK_ACK");
     }
@@ -845,13 +875,15 @@ async function applyUploadStatus(task, status, file) {
     task.state = "uploading";
     task.updatedAt = Date.now();
     await taskStore.save(task);
+    assertCurrentSession(session);
     renderQueue();
   }
 
   const current = validateUploadStatus(
-    await apiJson(`/api/local-v1/uploads/${task.uploadId}`, authToken),
+    await apiJson(`/api/local-v1/uploads/${task.uploadId}`, authToken, {}, session),
     { uploadId: task.uploadId, sha256: task.sha256, size: task.size },
   );
+  assertCurrentSession(session);
   task.received = [...current.received];
   task.progress = receivedProgress(task);
   const nextAction = getNextUploadAction(current, {
@@ -861,31 +893,36 @@ async function applyUploadStatus(task, status, file) {
   if (nextAction === "failed-integrity") {
     filesByTask.delete(task.taskId);
     await saveTaskState(task, "failed-integrity");
+    assertCurrentSession(session);
     return;
   }
   if (nextAction === "verify-receipt") {
-    await finishDurableTask(task, current);
+    await finishDurableTask(task, current, true, session);
     return;
   }
   if (nextAction === "commit") {
-    await commitUpload(task);
+    await commitUpload(task, session);
     return;
   }
   await saveTaskState(task, "ready");
+  assertCurrentSession(session);
 }
 
-async function commitUpload(task) {
+async function commitUpload(task, session) {
+  assertCurrentSession(session);
   const status = validateUploadStatus(
-    await apiJson(`/api/local-v1/uploads/${task.uploadId}/commit`, authToken, { method: "POST" }),
+    await apiJson(`/api/local-v1/uploads/${task.uploadId}/commit`, authToken, { method: "POST" }, session),
     { uploadId: task.uploadId, sha256: task.sha256, size: task.size },
   );
+  assertCurrentSession(session);
   if (status.state === "FAILED_INTEGRITY") {
     filesByTask.delete(task.taskId);
     await saveTaskState(task, "failed-integrity");
+    assertCurrentSession(session);
     return;
   }
   if (status.state === "DURABLE") {
-    await finishDurableTask(task, status, false);
+    await finishDurableTask(task, status, false, session);
     return;
   }
   task.received = [...status.received];
@@ -895,30 +932,35 @@ async function commitUpload(task) {
     ? "pending-receipt"
     : filesByTask.has(task.taskId) ? "ready" : "needs-file";
   await saveTaskState(task, nextState);
+  assertCurrentSession(session);
 }
 
-async function finishDurableTask(task, status, retryWithoutReceipt = true) {
+async function finishDurableTask(task, status, retryWithoutReceipt = true, session = sessionContext) {
+  assertCurrentSession(session);
   if (status.uploadId !== task.uploadId) {
     throw new UploadClientError("INVALID_UPLOAD_STATUS");
   }
   if (!status.receipt) {
     await saveTaskState(task, "pending-receipt");
-    if (retryWithoutReceipt) await commitUpload(task);
+    assertCurrentSession(session);
+    if (retryWithoutReceipt) await commitUpload(task, session);
     return;
   }
   await verifyReceipt(status.receipt, {
     uploadId: task.uploadId,
     sha256: task.sha256,
     size: task.size,
-  }, sessionContext.signingKey, sessionContext.ownerId);
+  }, session.signingKey, session.ownerId);
+  assertCurrentSession(session);
   task.received = [...status.received];
   task.progress = 100;
   task.recheckRequired = false;
   await saveTaskState(task, "verified");
+  assertCurrentSession(session);
   filesByTask.delete(task.taskId);
 }
 
-async function apiJson(path, token = authToken, options = {}) {
+async function apiJson(path, token = authToken, options = {}, session = null) {
   if (transportMode === "access") {
     return requestAccessApiJson(
       accessApiPathFromLocalPath(path),
@@ -928,7 +970,11 @@ async function apiJson(path, token = authToken, options = {}) {
   }
   if (transportMode === "lan") {
     const relativePath = path.replace(/^\/api\/local-v1/, "").replace(/[0-9a-f-]{36}/gi, value => value.toLowerCase());
-    return readApiJsonResponse(await lanApi.request(options.method ?? "GET", relativePath, options.body ?? null));
+    const receiver = session ?? sessionContext;
+    assertCurrentSession(receiver);
+    return readApiJsonResponse(await lanApi.request(
+      options.method ?? "GET", relativePath, options.body ?? null, receiver.channel,
+    ));
   }
   return requestApiJson(path, token, options);
 }
@@ -1019,6 +1065,8 @@ function renderQueue() {
 }
 
 function visibleTaskState(task) {
+  if (transportMode === "lan" && sessionContext && task.receiverScope !== sessionContext.scope &&
+      !["verified", "failed-integrity"].includes(task.state)) return "waiting-credentials";
   if (task.recheckRequired || !isConnected()) {
     if (task.state === "failed-integrity") return task.state;
     if (task.state === "verified") return "waiting-credentials";

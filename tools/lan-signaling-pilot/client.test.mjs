@@ -309,3 +309,36 @@ test("disconnect grace cancels on an in-place reconnect and releases a persisten
   assert.equal(persistent.opened.length, 1, "recovery failure does not loop");
   persistent.pilot.destroy();
 });
+
+test("an in-place LAN reconnect retains the same open upload channel without re-signaling", async () => {
+  const document = new EventTargetStub();
+  document.visibilityState = "visible";
+  const window = new EventTargetStub();
+  let helperAttempts = 0;
+  window.open = () => { helperAttempts += 1; return null; };
+  const pilot = new SignalingPilot({
+    window,
+    document,
+    navigator: { onLine: true },
+    cryptoApi: webcrypto,
+    store: { async get() { return null; } },
+    probe: false,
+    disconnectGraceMs: 30,
+    onState() {}
+  });
+  const channel = { readyState: "open", close() { this.readyState = "closed"; } };
+  const peer = { connectionState: "connected", close() { this.connectionState = "closed"; channel.close(); } };
+  pilot.channel = channel;
+  pilot.peer = peer;
+  pilot.handlePeerState(peer);
+  peer.connectionState = "disconnected";
+  pilot.handlePeerState(peer);
+  assert.equal(channel.readyState, "open");
+  peer.connectionState = "connected";
+  pilot.handlePeerState(peer);
+  await delay(40);
+  assert.equal(pilot.channel, channel);
+  assert.equal(channel.readyState, "open");
+  assert.equal(helperAttempts, 0, "same-peer reconnect does not start a second signaling attempt");
+  pilot.destroy();
+});

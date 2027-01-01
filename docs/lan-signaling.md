@@ -40,7 +40,9 @@ P-256 signing-key pin before running the queue. A transient disconnect leaves
 files eligible to resume in the same page. If the page has lost access to a
 source, reselect it and let the PWA compare the full size and digest before
 resuming. After reconnecting, upload status on the Mac decides which chunks
-are still needed. The queue stores task metadata in the browser.
+are still needed. The queue stores task metadata in the browser. An upload
+stays bound to its enrolled endpoint and receipt pin. Re-pairing stops active
+work for the old Vault and keeps its pending tasks available for that Vault.
 
 The `vault-upload-v1` channel is reliable and ordered. It carries one request
 at a time, starting with a JSON header `{id, method, path, size}`. The path and
@@ -51,11 +53,13 @@ one operation across all of its frames. The peer replies once with JSON
 validates the signature on the `DURABLE` receipt.
 
 The sidecar accepts the upload channel following authenticated signaling for
-the paired key. That key grants upload and upload status for the configured
-vault. Keep it with trusted devices that share this vault. The sidecar
-reassembles a bounded request and forwards the allowed operation to a single
-fixed `127.0.0.1` Swift receiver with an independent runtime credential. The
-receiver binds its API to one stable LAN owner and acknowledges chunks only
+the paired key. A deadline bounds connections that never open a channel.
+Established channels close after inactivity. The key grants upload and upload
+status for the configured vault. Keep it with trusted devices that share this
+vault. The sidecar reassembles a bounded request and forwards the allowed
+operation to a single fixed `127.0.0.1` Swift receiver with an independent
+runtime credential. The receiver binds its API to one stable LAN owner and
+acknowledges chunks only
 after the existing storage and ledger commit. Swift serves no web files in
 LAN mode. The signaling HTTP page relays encrypted connection messages and
 has access to neither media nor the receiver credential. Publish only the

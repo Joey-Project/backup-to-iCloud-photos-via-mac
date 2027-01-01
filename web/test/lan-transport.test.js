@@ -72,3 +72,20 @@ test("LAN transport accepts the persisted upload status route", async () => {
   assert.equal(response.status, 200);
   assert.equal(JSON.parse(channel.sent[0]).path, `/uploads/${ID}`);
 });
+
+test("a request cannot move its unread chunk body onto a replacement channel", async () => {
+  const firstChannel = new Channel();
+  const secondChannel = new Channel();
+  const transport = new LanApiTransport({ uuid: () => ID, timeoutMs: 1000 });
+  transport.attach(firstChannel);
+  let releaseBody;
+  const body = new Blob([Uint8Array.of(0)]);
+  body.arrayBuffer = () => new Promise(resolve => { releaseBody = () => resolve(Uint8Array.of(7).buffer); });
+  const request = transport.request("PUT", `/uploads/${ID}/chunks/0`, body, firstChannel);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  transport.attach(secondChannel);
+  releaseBody();
+  await assert.rejects(request, /channel changed while reading body/);
+  assert.equal(firstChannel.sent.length, 1, "only the request header reached the original channel");
+  assert.deepEqual(secondChannel.sent, [], "the old chunk body never reached the replacement Vault");
+});

@@ -42,6 +42,7 @@ MAX_CHALLENGES = 64
 MAX_HTTP_IN_FLIGHT = 16
 MAX_ACTIVE_PEERS = 2
 PEER_LIFETIME_SECONDS = 30.0
+UPLOAD_CHANNEL_OPEN_TIMEOUT_SECONDS = 20.0
 BASE64URL_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 KEY_FILE_RE = re.compile(r"\A[A-Za-z0-9_-]{43}\Z")
 RELAY_HOST_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local\Z")
@@ -563,6 +564,23 @@ async def expire_peer(state: PeerState, session: str, peer: RTCPeerConnection) -
             state.peer_timers.pop(session, None)
 
 
+async def expire_upload_before_open(
+    state: PeerState,
+    session: str,
+    peer: RTCPeerConnection,
+    channel_open: asyncio.Event,
+) -> None:
+    try:
+        await asyncio.wait_for(channel_open.wait(), timeout=UPLOAD_CHANNEL_OPEN_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        await close_peer(state, session, peer, cancel_timer=False)
+    except asyncio.CancelledError:
+        raise
+    finally:
+        if state.peer_timers.get(session) is asyncio.current_task():
+            state.peer_timers.pop(session, None)
+
+
 async def offer(request: web.Request) -> web.Response:
     state = request.app[PEER_STATE_KEY]
     if request.content_type != "application/json":
@@ -598,12 +616,20 @@ async def offer(request: web.Request) -> web.Response:
     state.peers[session] = peer
     probe_channels = 0
     probe_echoed = False
+    upload_mode = state.config.receiver_port is not None
+    upload_channel_open = asyncio.Event() if upload_mode else None
+    if upload_mode:
+        open_task = asyncio.create_task(
+            expire_upload_before_open(state, session, peer, upload_channel_open)
+        )
+        state.peer_timers[session] = open_task
+        state.peer_tasks.add(open_task)
+        open_task.add_done_callback(state.peer_tasks.discard)
 
     @peer.on("datachannel")
     def on_datachannel(channel: Any) -> None:
         nonlocal probe_channels
         probe_channels += 1
-        upload_mode = state.config.receiver_port is not None
         expected_label = "vault-upload-v1" if upload_mode else "probe"
         if probe_channels != 1:
             channel.close()
@@ -636,6 +662,13 @@ async def offer(request: web.Request) -> web.Response:
             @channel.on("close")
             async def on_upload_channel_close() -> None:
                 await close_upload_session()
+
+            @channel.on("open")
+            def on_upload_channel_open() -> None:
+                if upload_channel_open is not None:
+                    upload_channel_open.set()
+            if channel.readyState == "open" and upload_channel_open is not None:
+                upload_channel_open.set()
 
             task = asyncio.create_task(
                 serve_upload_channel(
@@ -699,10 +732,11 @@ async def offer(request: web.Request) -> web.Response:
         state.telemetry_event("offer_answered")
         if state.peers.get(session) is not peer or peer.connectionState in {"failed", "closed"}:
             raise ValueError("peer closed before answer publication")
-        task = asyncio.create_task(expire_peer(state, session, peer))
-        state.peer_tasks.add(task)
-        state.peer_timers[session] = task
-        task.add_done_callback(state.peer_tasks.discard)
+        if not upload_mode:
+            task = asyncio.create_task(expire_peer(state, session, peer))
+            state.peer_tasks.add(task)
+            state.peer_timers[session] = task
+            task.add_done_callback(state.peer_tasks.discard)
         return response
     except asyncio.CancelledError:
         await close_peer(state, session, peer)
